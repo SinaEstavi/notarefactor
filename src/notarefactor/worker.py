@@ -431,7 +431,7 @@ def _fd_path(fd):
         return None
 
 
-def _in_box(path, dir_fd=None, allow_devnull=False, box=None):
+def _in_box(path, dir_fd=None, allow_devnull=False, box=None, fd_path=_fd_path):
     target_box = BOX if box is None else box
     if not target_box:
         return False
@@ -444,7 +444,7 @@ def _in_box(path, dir_fd=None, allow_devnull=False, box=None):
         if dir_fd is not None:
             fd = int.__index__(operator.index(dir_fd)) if type(dir_fd) is not int else dir_fd
             if fd >= 0 and not os.path.isabs(name):
-                folder = _fd_path(fd)
+                folder = fd_path(fd)
                 if folder is None:
                     return False
                 name = os.path.join(folder, name)
@@ -456,7 +456,7 @@ def _in_box(path, dir_fd=None, allow_devnull=False, box=None):
     return (allow_devnull and real == os.devnull) or (real + os.sep).startswith(target_box + os.sep)
 
 
-def _sqlite_in_box(target, box=None):
+def _sqlite_in_box(target, box=None, in_box=_in_box):
     try:
         raw = os.fsdecode(target)
     except (TypeError, ValueError):
@@ -484,10 +484,10 @@ def _sqlite_in_box(target, box=None):
                 return True
             if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
                 path = path[1:]
-            return _in_box(path, box=box)
+            return in_box(path, box=box)
         except (TypeError, ValueError):
             return False
-    return _in_box(raw, box=box)
+    return in_box(raw, box=box)
 
 
 def _refuse(event, what):
@@ -547,14 +547,83 @@ def _install_wall(box):
                 if hasattr(mod, name):
                     setattr(mod, name, fn)
 
+    attach_guard = None
+    sqlite3_mod = None
+
+    def audit(event, args):
+        global TOUCHED
+        if getattr(local, "inside", False):
+            return
+        if event == "sqlite3.connect/handle":
+            if attach_guard is not None and sqlite3_mod is not None and args:
+                local.inside = True
+                try:
+                    attach_guard(args[0])
+                except sqlite3_mod.ProgrammingError:
+                    pass
+                finally:
+                    local.inside = False
+            return
+        if event != "open" and event not in PATH_EVENTS and event not in ALWAYS \
+                and event != "sqlite3.connect":
+            return
+        local.inside = True
+        try:
+            if event == "open":
+                path, mode, flags = args
+                is_write = (isinstance(flags, int) and bool(int.__and__(flags, WRITING))) or _is_write_mode(mode)
+                if not is_write:
+                    return
+                if in_box(path, allow_devnull=True, box=box) and not ASKING:
+                    TOUCHED = True
+                    return
+                what = ("write", str(path))
+            elif event == "sqlite3.connect":
+                if sql_ok(args[0], box=box):
+                    TOUCHED = True
+                    return
+                what = ("sqlite3", str(args[0]))
+            elif event in PATH_EVENTS:
+                if event in ("os.rename", "os.link"):
+                    paths = list(args[:2])
+                    ok = len(args) >= 4 and in_box(args[0], args[-2], box=box) and in_box(args[1], args[-1], box=box)
+                else:
+                    paths = [a for a in args if isinstance(a, (str, bytes, os.PathLike))]
+                    if event == "os.symlink":
+                        paths = paths[1:]  # where the link points does not matter, where it is made does
+                    folder = args[-1] if event in HAS_DIR_FD else None
+                    ok = bool(paths) and all(in_box(p, folder, box=box) for p in paths)
+                if ok:
+                    TOUCHED = True
+                    return
+                what = (event, " ".join(str(p) for p in paths))
+            elif event == "subprocess.Popen":
+                command, folder, env = args[1:4]
+                own = {k: v for k, v in (env or {}).items() if os.environ.get(k) != v}
+                what = ("run", repr(command) + (" in %s" % folder if folder else "") + (
+                    " with %r in the environment%s" % (own, "" if os.environ.keys() <= env.keys() else " and nothing else") if env is not None else ""))
+            elif event.startswith("socket."):
+                what = ("network", repr(args[-1] if event == "socket.connect" else args[0]))
+            else:
+                what = (event, _scrub(repr(args))[:200])
+            refuse(*what)
+        finally:
+            local.inside = False
+
+    sys.addaudithook(audit)
+
     try:
         import sqlite3
+        import _sqlite3
+        sqlite3_mod = sqlite3
         attach_code = getattr(sqlite3, "SQLITE_ATTACH", 24)
         real_connect = sqlite3.connect
-        real_set_auth = sqlite3.Connection.set_authorizer
+        real_conn = sqlite3.Connection
+        real_set_auth = real_conn.set_authorizer
 
-        def attach_guard(conn):
-            holder = [None]
+        def attach_guard(conn, holder=None):
+            if holder is None:
+                holder = [None]
 
             def check(action, a1, a2, db, trigger):
                 if action == attach_code and (a1 is None or not sql_ok(a1, box=box)):
@@ -570,29 +639,48 @@ def _install_wall(box):
         def safe_factory(base):
             class _SafeConnection(base):
                 def __init__(self, *a, **kw):
+                    self._nar_auth = [None]
                     super().__init__(*a, **kw)
-                    self._nar_auth = attach_guard(self)
+                    attach_guard(self, self._nar_auth)
 
                 def set_authorizer(self, callback):
                     self._nar_auth[0] = callback
             return _SafeConnection
 
-        safe_default = safe_factory(sqlite3.Connection)
-        factory_cache = {sqlite3.Connection: safe_default}
+        safe_default = safe_factory(real_conn)
+        factory_cache = {real_conn: safe_default, safe_default: safe_default}
 
         def guarded_connect(*args, **kwargs):
+            callable_factory = False
             if "factory" in kwargs and kwargs["factory"] is not None:
                 base = kwargs["factory"]
-                kwargs["factory"] = factory_cache.setdefault(base, safe_factory(base)) if isinstance(base, type) else base
+                if isinstance(base, type):
+                    kwargs["factory"] = factory_cache.setdefault(base, safe_factory(base))
+                else:
+                    callable_factory = True
             elif len(args) >= 6 and args[5] is not None:
                 base = args[5]
-                wrapped = factory_cache.setdefault(base, safe_factory(base)) if isinstance(base, type) else base
-                args = args[:5] + (wrapped,) + args[6:]
+                if isinstance(base, type):
+                    wrapped = factory_cache.setdefault(base, safe_factory(base))
+                    args = args[:5] + (wrapped,) + args[6:]
+                else:
+                    callable_factory = True
             else:
                 kwargs["factory"] = safe_default
-            return real_connect(*args, **kwargs)
+            conn = real_connect(*args, **kwargs)
+            if callable_factory:
+                try:
+                    attach_guard(conn)
+                except BaseException:
+                    conn.close()
+                    raise
+            return conn
 
-        sqlite3.connect = guarded_connect
+        for mod in (sqlite3, sqlite3.dbapi2, _sqlite3):
+            if hasattr(mod, "connect"):
+                mod.connect = guarded_connect
+            if hasattr(mod, "Connection"):
+                mod.Connection = safe_default
     except ImportError:
         attach_guard = None
 
@@ -654,68 +742,6 @@ def _install_wall(box):
             module = sys.modules.get(name)
             if module is not None and hasattr(module, "_fork_exec"):
                 module._fork_exec = fork_exec
-
-    def audit(event, args):
-        global TOUCHED
-        if getattr(local, "inside", False):
-            return
-        if event == "sqlite3.connect/handle":
-            if attach_guard is not None and args:
-                local.inside = True
-                try:
-                    attach_guard(args[0])
-                except sqlite3.ProgrammingError:
-                    pass
-                finally:
-                    local.inside = False
-            return
-        if event != "open" and event not in PATH_EVENTS and event not in ALWAYS \
-                and event != "sqlite3.connect":
-            return
-        local.inside = True
-        try:
-            if event == "open":
-                path, mode, flags = args
-                is_write = (isinstance(flags, int) and bool(int.__and__(flags, WRITING))) or _is_write_mode(mode)
-                if not is_write:
-                    return
-                if in_box(path, allow_devnull=True, box=box) and not ASKING:
-                    TOUCHED = True
-                    return
-                what = ("write", str(path))
-            elif event == "sqlite3.connect":
-                if sql_ok(args[0], box=box):
-                    TOUCHED = True
-                    return
-                what = ("sqlite3", str(args[0]))
-            elif event in PATH_EVENTS:
-                if event in ("os.rename", "os.link"):
-                    paths = list(args[:2])
-                    ok = len(args) >= 4 and in_box(args[0], args[-2], box=box) and in_box(args[1], args[-1], box=box)
-                else:
-                    paths = [a for a in args if isinstance(a, (str, bytes, os.PathLike))]
-                    if event == "os.symlink":
-                        paths = paths[1:]  # where the link points does not matter, where it is made does
-                    folder = args[-1] if event in HAS_DIR_FD else None
-                    ok = bool(paths) and all(in_box(p, folder, box=box) for p in paths)
-                if ok:
-                    TOUCHED = True
-                    return
-                what = (event, " ".join(str(p) for p in paths))
-            elif event == "subprocess.Popen":
-                command, folder, env = args[1:4]
-                own = {k: v for k, v in (env or {}).items() if os.environ.get(k) != v}
-                what = ("run", repr(command) + (" in %s" % folder if folder else "") + (
-                    " with %r in the environment%s" % (own, "" if os.environ.keys() <= env.keys() else " and nothing else") if env is not None else ""))
-            elif event.startswith("socket."):
-                what = ("network", repr(args[-1] if event == "socket.connect" else args[0]))
-            else:
-                what = (event, _scrub(repr(args))[:200])
-            refuse(*what)
-        finally:
-            local.inside = False
-
-    sys.addaudithook(audit)
 
 
 # ---------------------------------------------------------------------- determinism
@@ -2332,9 +2358,10 @@ def load(cfg):
     OURS = os.path.realpath(path)
     WANTED[:] = cfg["marks"]
     install_loader(root, {OURS})
-    folders = [os.path.join(root, cfg["import_root"]), root, os.path.join(root, "src")]
-    sys.path[:0] = [f for f in dict.fromkeys(os.path.normpath(f) for f in folders) if os.path.isdir(f)]
+    folders = [f for f in dict.fromkeys(os.path.normpath(f) for f in (
+        os.path.join(root, cfg["import_root"]), root, os.path.join(root, "src"))) if os.path.isdir(f)]
     enter(cfg)
+    sys.path[:0] = folders
     note_questions(root)
     note_logging()
     name = cfg["module"]

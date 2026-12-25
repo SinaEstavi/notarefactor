@@ -858,7 +858,7 @@ def is_foreign(folder):
 
 def remove_tree(path):
     """Remove a folder even when tested code took write or list rights away from subfolders."""
-    def unlock(target):
+    def unlock(target, is_dir=False):
         if os.path.islink(target):
             return
         if hasattr(os, "chflags") and hasattr(stat, "UF_IMMUTABLE"):
@@ -868,22 +868,26 @@ def remove_tree(path):
                     os.chflags(target, flags & ~stat.UF_IMMUTABLE)
             except OSError:
                 pass
-        try:
-            os.chmod(target, 0o700)
-        except OSError:
-            pass
+        if is_dir:
+            try:
+                os.chmod(target, 0o700)
+            except OSError:
+                pass
 
     if not path or not os.path.lexists(path):
         return
     if os.path.islink(path) or not os.path.isdir(path):
+        unlock(path)
         try:
             os.unlink(path)
         except OSError:
             pass
         return
-    unlock(path)
-    for here, dirs, _files in os.walk(path):
+    unlock(path, is_dir=True)
+    for here, dirs, files in os.walk(path):
         for name in dirs:
+            unlock(os.path.join(here, name), is_dir=True)
+        for name in files:
             unlock(os.path.join(here, name))
     shutil.rmtree(path, ignore_errors=True)
 
@@ -925,9 +929,11 @@ def python_files(root):
         for path in (os.path.join(here, f) for f in sorted(files) if f.endswith(".py")):
             rel = os.path.relpath(path, root)
             try:
-                if os.path.isfile(path):
+                if stat.S_ISREG(os.stat(path).st_mode):
                     with open(path, "rb") as f:
                         yield rel, f.read()
+            except FileNotFoundError:
+                continue
             except OSError:
                 yield rel, None
     for rel in sorted(unreadable):

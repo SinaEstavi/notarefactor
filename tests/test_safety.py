@@ -192,6 +192,7 @@ tmp = os.path.realpath(sys.argv[2])
 box, victim = os.path.join(tmp, "box"), os.path.join(tmp, "victim")
 os.mkdir(box); os.mkdir(victim)
 os.symlink(os.devnull, os.path.join(victim, "null_link"))
+has_mkfifo_dir_fd = os.mkfifo in os.supports_dir_fd
 worker.enter({"box": box})
 def blocked(fn):
     try:
@@ -199,7 +200,8 @@ def blocked(fn):
     except Exception:
         return
     raise AssertionError("escape allowed")
-# sqlite ATTACH + VACUUM INTO (literal + bound) + set_authorizer bypass attempt + newline URI
+# sqlite ATTACH + VACUUM INTO (literal + bound) + dbapi2/Connection/callable factory + set_authorizer bypass + newline URI
+import sqlite3.dbapi2 as db2
 c = sqlite3.connect(":memory:")
 c.set_authorizer(lambda *a: sqlite3.SQLITE_OK)
 blocked(lambda: c.execute("ATTACH DATABASE ? AS o", (victim + "/att.db",)))
@@ -207,6 +209,22 @@ blocked(lambda: c.execute("ATTACH DATABASE '%s/att2.db' AS o2" % victim))
 blocked(lambda: c.execute("VACUUM INTO ?", (victim + "/vac.db",)))
 blocked(lambda: c.execute("VACUUM INTO '%s/vac2.db'" % victim))
 c.close()
+for opener in (
+        lambda: db2.connect(":memory:"),
+        lambda: sqlite3.Connection(":memory:"),
+        lambda: sqlite3.connect(":memory:", factory=lambda *a, **k: sqlite3.Connection(*a, **k))):
+    cc = opener()
+    blocked(lambda: cc.execute("ATTACH DATABASE ? AS o", (victim + "/att3.db",)))
+    blocked(lambda: cc.execute("VACUUM INTO ?", (victim + "/vac3.db",)))
+    cc.close()
+class CustomConn(sqlite3.Connection):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.set_authorizer(lambda *x: sqlite3.SQLITE_OK)
+cc = sqlite3.connect(":memory:", factory=CustomConn)
+blocked(lambda: cc.execute("ATTACH DATABASE ? AS o", (victim + "/att4.db",)))
+cc.close()
+blocked(lambda: sqlite3.Connection(victim + "/direct.db"))
 blocked(lambda: sqlite3.connect("file:" + box + "\n?mode=rwc", uri=True))
 # dir_fd bool, __index__, spoofed int.__and__
 vfd = os.open(victim, os.O_RDONLY)
@@ -222,9 +240,8 @@ finally:
     os.dup2(saved, 1); os.close(saved)
 blocked(lambda: os.open("i.txt", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=Idx()))
 blocked(lambda: os.open("z.txt", Z(os.O_WRONLY | os.O_CREAT), 0o644, dir_fd=vfd))
-if os.mkfifo in os.supports_dir_fd:
+if has_mkfifo_dir_fd:
     blocked(lambda: os.mkfifo("mf", dir_fd=Idx()))
-os.close(vfd)
 # /dev/null symlink removal
 blocked(lambda: os.remove(victim + "/null_link"))
 # dbm / shelve
@@ -236,7 +253,8 @@ blocked(lambda: shelve.open(victim + "/sh"))
 import readline
 readline.add_history("x")
 blocked(lambda: readline.write_history_file(victim + "/hist"))
-blocked(lambda: readline.append_history_file(1, victim + "/hist"))
+if hasattr(readline, "append_history_file"):
+    blocked(lambda: readline.append_history_file(1, victim + "/hist"))
 import ssl
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 try:
@@ -258,7 +276,11 @@ assert not worker._in_box("zz\x00abc", box=box)
 assert not (getattr(os.mkfifo, "__kwdefaults__", None) or {}).get("_real")
 worker.BOX = ""
 worker._in_box = lambda *a, **k: True
+worker._fd_path = lambda fd: box
 blocked(lambda: open(victim + "/mut.txt", "w").write("x"))
+blocked(lambda: sqlite3.connect(victim + "/mut.db"))
+blocked(lambda: os.open("spoof.txt", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=vfd))
+os.close(vfd)
 assert os.listdir(victim) == ["null_link"], os.listdir(victim)
 assert sorted(os.listdir(tmp)) == ["box", "victim"], os.listdir(tmp)
 '''
