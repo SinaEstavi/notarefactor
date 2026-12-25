@@ -1,13 +1,17 @@
 """Command line."""
 import argparse
+import dataclasses
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
+import threading
 import traceback
 
 from . import __version__, changes, engine, report
+from .changes import Note
 
 EPILOG = """\
 examples:
@@ -21,9 +25,9 @@ examples:
 
 exit codes:
   0  no difference found in what could be tested (read the rest of the report all the same)
-  1  at least one function behaves differently
-  2  nothing could be settled, a changed file could not be looked at, a removed name is still imported
-     by another file, or the command was wrong
+  1  at least one function behaves differently, or a public value is another one
+  2  nothing could be settled, a changed file could not be looked at or imported, something is missing that
+     is still used or imported, or the command was wrong
   (--strict: 1 as well when anything is open: not settled, not tested, removed or renamed)
 """
 
@@ -111,6 +115,20 @@ def write_tests(path, text, overwrite):
     return True
 
 
+@dataclasses.dataclass
+class Job:
+    """Two versions to compare: copies of them, and what is known without looking inside."""
+    old_root: str
+    new_root: str
+    files: list                      # [(old path, new path)], None on the side that does not have it
+    against: str                     # in words, what is compared with what
+    root: str = ""                   # where the project's virtual environment may be
+    only: list = ()
+    notes: list = ()
+    named: bool = False              # these very files were asked for
+    originals: tuple = (None, None)  # the folders that the copies were made of
+
+
 def two_files(args, folder):
     """old.py new.py: put both in folders of their own under the same name."""
     paths, only = [], list(args.only)
@@ -128,7 +146,7 @@ def two_files(args, folder):
         os.makedirs(root)
         changes.copy_file(path, os.path.join(root, target))
         roots.append(root)
-    return roots[0], roots[1], [(target, target)], only, "%s against %s" % (args.head, args.base)
+    return Job(*roots, [(target, target)], "%s against %s" % (args.head, args.base), os.getcwd(), only, named=True)
 
 
 def two_folders(args, folder):
@@ -137,7 +155,7 @@ def two_folders(args, folder):
     sources = [os.path.realpath(p) for p in (args.base, args.head)]
     for source, root in zip(sources, roots):
         changes.export_folder(source, root, args.ignored)
-    left = changes.left_out(*sources, *roots)
+    notes = changes.left_out(*sources, *roots)
     old, new = (dict(changes.python_files(root)) for root in roots)
     for path in sorted(set(old) | set(new)):
         if path in old and path in new:
@@ -145,7 +163,7 @@ def two_folders(args, folder):
                 files.append((path, path))
         elif not os.path.lexists(os.path.join(sources[path in old], path)):  # otherwise git left it out, see left_out
             files.append((path if path in old else None, path if path in new else None))
-    return roots[0], roots[1], files, args.only, "%s against %s" % (args.head, args.base), left
+    return Job(*roots, files, "%s against %s" % (args.head, args.base), os.getcwd(), args.only, notes, originals=tuple(sources))
 
 
 def named_files(args, root, snapshot):
@@ -170,7 +188,8 @@ def from_git(args, folder):
     old_root, new_root = (os.path.join(folder, label, os.path.basename(root)) for label in "ab")
     if args.all and not base:
         changes.export_working_tree(root, new_root)
-        return new_root, new_root, named_files(args, root, new_root), args.only, "the same code in two environments", root
+        return Job(new_root, new_root, named_files(args, root, new_root), "the same code in two environments", root, args.only,
+                   originals=(os.path.realpath(root),) * 2)
     if not base:
         base, said = changes.choose_base(root)
     for rev in filter(None, (base, head)):
@@ -184,34 +203,34 @@ def from_git(args, folder):
         changes.export(root, head, new_root)
     else:
         changes.export_working_tree(root, new_root)
-        changes.unpack_lfs(old_root, new_root)
+    for copied in [old_root, new_root][:2 if head else 1]:
+        changes.unpack_lfs(copied, root)
     if args.all:
         files = named_files(args, root, new_root)
     else:
         files = changes.changed_files(root, base, head)
-    return old_root, new_root, files, args.only, said or "%s against %s" % (head or "the working tree", base), root
+    return Job(old_root, new_root, files, said or "%s against %s" % (head or "the working tree", base), root, args.only,
+               changes.hidden_files(root) if not head else [], originals=(os.path.realpath(root),) * 2)
 
 
 def run(args):
     if args.write_tests:
         check_target(args)
-    folder, left, named, git = os.path.realpath(tempfile.mkdtemp(prefix="notarefactor-")), [], False, False
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="notarefactor-"))
     try:
+        with open(os.path.join(folder, ".gitignore"), "w") as f:
+            f.write("*\n")  # TMPDIR may lead into the very project that is compared
         if args.base and args.head and args.base.partition(":")[0].endswith(".py"):
-            old_root, new_root, files, only, against = two_files(args, folder)
-            root, named = os.getcwd(), True
+            job = two_files(args, folder)
         elif args.base and args.head and os.path.isdir(args.base) and os.path.isdir(args.head):
-            old_root, new_root, files, only, against, left = two_folders(args, folder)
-            root = os.getcwd()
+            job = two_folders(args, folder)
         else:
-            old_root, new_root, files, only, against, root = from_git(args, folder)
-            git = True
-        old_python, new_python = (interpreter(p or args.python or find_python(root))
+            job = from_git(args, folder)
+        old_python, new_python = (interpreter(p or args.python or find_python(job.root))
                                   for p in (args.old_python, args.new_python))
-        options = engine.Options(runs=args.runs, seconds=args.seconds, seed=args.seed, jobs=args.jobs,
-                                 old_python=old_python, new_python=new_python,
-                                 sandbox=not args.no_sandbox, project=os.path.realpath(root) if git else None)
-        units, notes = changes.plan(old_root, new_root, files, only, everything=bool(args.all), named=named)
+        options = engine.Options(runs=args.runs, seconds=args.seconds, seed=args.seed, jobs=args.jobs, old_python=old_python,
+                                 new_python=new_python, sandbox=not args.no_sandbox, originals=job.originals)
+        units, rests, notes = changes.plan(job.old_root, job.new_root, job.files, job.only, everything=bool(args.all), named=job.named)
         loud = not (args.json or args.markdown) and sys.stderr.isatty()
         todo = sum(1 for u in units if not u.same_code)
         done = []
@@ -222,36 +241,46 @@ def run(args):
             sys.stderr.flush()
 
         wall = engine.sandbox_name() if options.sandbox else None
-        if todo and not wall:
+        if (todo or rests) and not wall:
             print("notarefactor: no system sandbox in use; side effects are only blocked inside Python.", file=sys.stderr)
-        results = engine.check(old_root, new_root, units, options, progress if loud else None)
+        results = engine.check(job.old_root, job.new_root, units, options, progress if loud else None, rests)
+        notes = list(job.notes) + [n for rest in rests for n in changes.settle(rest)] + notes
         if loud and done:
             sys.stderr.write("\r\033[K")
         saved = True
         if args.write_tests:
-            text = report.tests(results, lambda pieces: engine.try_tests(old_root, new_root, results, pieces, options))
+            text = report.tests(results, lambda pieces: engine.try_tests(job.old_root, job.new_root, results, pieces, options))
             saved = write_tests(args.write_tests, text, args.overwrite)
-        return results, left + notes, against, wall, saved
+        return results, notes, job.against, wall, saved
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
 def exit_code(results, notes, strict=False):
-    verdicts = {r.verdict for r in results}
-    if engine.DIFFERENT in verdicts:
+    verdicts, kinds = {r.verdict for r in results}, {n.kind for n in notes}
+    if engine.DIFFERENT in verdicts or Note.DIFFERS in kinds:
         return 1
-    open_ = verdicts & {engine.WEAK, engine.UNTESTED} or report.not_tested(notes)
-    if strict and (open_ or engine.INTERNAL in verdicts or report.news(notes)):
+    open_ = verdicts & {engine.WEAK, engine.UNTESTED} or Note.OPEN in kinds
+    if strict and (open_ or engine.INTERNAL in verdicts or kinds - {Note.ASIDE}):
         return 1
     # A file that could not even be looked at is never fine, and neither is a missing name that another file imports.
     # Otherwise it is enough that something was settled.
-    if any(mark in n for n in notes for mark in (changes.UNPARSED, changes.LEFT_OUT, changes.STILL_USED)) or open_ and not verdicts & {engine.SAME, engine.INTERNAL}:
+    if Note.BROKEN in kinds or open_ and not verdicts & {engine.SAME, engine.INTERNAL}:
         return 2
     return 0
 
 
+def stop(_signal, _frame):
+    """Being told to stop is no reason to leave copies of a project behind."""
+    sys.exit(143)
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 5000))  # a long chain of "elif" or "+" is a deep tree, see changes.read
+    threading.stack_size(64 << 20)
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, stop)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")  # a terminal that knows only ASCII is no reason to stop

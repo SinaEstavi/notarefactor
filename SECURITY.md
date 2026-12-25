@@ -20,7 +20,7 @@ notarefactor imports your changed modules and calls their functions. Treat it li
 
 - **Commits and branches**: every tracked file, also a tracked `.env`.
 - **The working tree and `--all`**: tracked files, and new files that git does not ignore. New files are left out as well when
-  they are hidden or named like a key (see below), unless they are Python files.
+  they are hidden or named like a key (see below). The report names new Python files that were left out for that reason.
 - **Two folders inside a repository**: the same rule. A Python file that differs but that git ignores may be private: the
   report names it and says that it was not tested, and the exit code is 2, unless you add `--ignored`.
 - **Two folders outside a repository**, without git installed, or with `--ignored`: only names decide. Everything is copied
@@ -29,8 +29,8 @@ notarefactor imports your changed modules and calls their functions. Treat it li
   with another name is copied.
 - **Two files**: these two files only.
 - Regular files keep their executable bit (755 or 644). Links that lead out of the copy are removed.
-- For a file in Git LFS a commit holds only a checksum. If your working tree has exactly that file, it is used. Nothing is
-  downloaded.
+- For a file in Git LFS a commit holds only a checksum. If your working tree has exactly that file, it is used, also when two
+  commits are compared. If not, the code finds the note with the checksum. Nothing is downloaded.
 
 The GitHub action keeps its files in a folder of its own under `$RUNNER_TEMP`, removes it at the end, and writes nothing into
 your checkout. It starts without the checkout on Python's path, so a `json.py` in there does not run in place of Python's own.

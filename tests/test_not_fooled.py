@@ -258,7 +258,7 @@ class Repository(Case):
                 "class Dog(Animal):\n    def __init__(self, name: str):\n        self.name = name\n"
         self.write("m.py", moved % "hi")
         code, found, document = self.check()
-        self.assertEqual((code, document["other_changes"]), (0, []))
+        self.assertEqual((code, document["behavior_changed"], document["other_changes"]), (0, False, ["m.py: Animal is new"]))
         self.write("m.py", moved % "hello")
         code, found, _ = self.check()
         self.assertEqual((code, found["Dog.greet"]["verdict"]), (1, "different"))

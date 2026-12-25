@@ -6,6 +6,7 @@ list of dicts with a numeric ``price`` and an optional ``qty``. This module read
 from the syntax tree, for both versions of a function, without running anything.
 """
 import ast
+import inspect
 import re
 
 STR = set(dir(str)) - set(dir(object))
@@ -51,11 +52,14 @@ BY_NAME = [(re.compile(p), kind) for p, kind in BY_NAME]
 class Shape:
     """Votes for what a value may be, plus what is known about its parts."""
 
-    __slots__ = ("votes", "elem", "keys", "attrs", "consts", "ret", "value", "size")
+    __slots__ = ("votes", "elem", "keys", "attrs", "consts", "ret", "value", "size", "waits", "calls", "like")
 
     def __init__(self):
         self.votes, self.keys, self.attrs, self.consts = {}, {}, {}, []
         self.elem = self.ret = self.value = self.size = None
+        self.like = None  # it goes back into the same parameter: the child of a node is a node
+        self.waits = False  # it is a function, and its calls are awaited
+        self.calls = set()  # the methods of it that are called: (name, how many arguments, the names of others)
 
     def vote(self, kind, weight=1.0):
         self.votes[kind] = self.votes.get(kind, 0) + weight
@@ -89,6 +93,9 @@ class Shape:
     def absorb(self, other, depth=0):
         if other is None or other is self or depth > 4:
             return
+        self.waits = self.waits or other.waits
+        self.like = self.like or other.like
+        self.calls |= other.calls
         for kind, weight in other.votes.items():
             self.vote(kind, weight)
         for c in other.consts:
@@ -120,6 +127,7 @@ def literal(node):
 class Reader(ast.NodeVisitor):
     def __init__(self, functions, depth=0):
         self.functions, self.depth, self.env, self.constants = functions, depth, {}, {}
+        self.fn, self.top = None, {}  # the function that is read, and the shapes of its parameters
 
     # -- what shape does this expression refer to, if any
     def shape(self, node):
@@ -162,6 +170,8 @@ class Reader(ast.NodeVisitor):
             base = self.shape(func.value)
             if base is None:
                 return None
+            if func.attr in base.attrs and base.attrs[func.attr].waits:
+                return base.attrs[func.attr].result()
             if func.attr in SAME_STR:
                 return base
             if func.attr in ("get", "pop", "setdefault") and node.args:
@@ -273,12 +283,23 @@ class Reader(ast.NodeVisitor):
                 base = self.shape(target.value)
                 if base is not None:
                     base.vote("dict", 0.5)
+            elif isinstance(target, ast.Attribute) and getattr(target.value, "id", "") not in ("self", "cls"):
+                self.visit(target)
             self.bind(target, shape)
 
     def visit_AnnAssign(self, node):
         if node.value is not None:
             self.visit(node.value)
             self.bind(node.target, self.shape(node.value))
+
+    def visit_Await(self, node):
+        func = getattr(node.value, "func", None)
+        base = self.shape(func.value) if isinstance(func, ast.Attribute) else None
+        waits = base.vote("rec", 5).attr(func.attr) if base is not None else self.env.get(func.id) if isinstance(func, ast.Name) else None
+        if waits is not None:
+            waits.waits = True
+            waits.result()
+        self.visit(node.value)
 
     def visit_NamedExpr(self, node):
         self.visit(node.value)
@@ -431,7 +452,9 @@ class Reader(ast.NodeVisitor):
                 known = True
         if not known or not called:
             shape.vote("rec", 1.5 if not known else 0.5)
-            shape.attr(name)
+        field = shape.attr(name)
+        if called:
+            field.vote("callable", 3).result()
 
     def key_function(self, node):
         """sorted(rows, key=lambda r: r["score"]) says what one row looks like."""
@@ -474,6 +497,11 @@ class Reader(ast.NodeVisitor):
             self.visit(arg)
         for kw in node.keywords:
             self.visit(kw.value)
+        name = getattr(func, "id", getattr(func, "attr", ""))
+        for part in [k.value for k in node.keywords if k.arg in ("key", "target", "default_factory")] + node.args[:1] * (name in ITSELF_CALLS):
+            shape = self.shape(part) if isinstance(part, ast.Name) else None
+            if shape is not None:
+                shape.vote("callable", 3).result()
         shapes = [self.shape(a) for a in node.args]
         first = shapes[0] if shapes else None
         if isinstance(func, ast.Attribute):
@@ -481,6 +509,7 @@ class Reader(ast.NodeVisitor):
             base = self.shape(func.value)
             if base is not None:
                 self.attribute(base, func.attr, called=True)
+                base.calls.add((func.attr, len(node.args), tuple(k.arg or "" for k in node.keywords)))
                 if func.attr in ("get", "pop", "setdefault") and node.args:
                     ok, key = literal(node.args[0])
                     if ok and isinstance(key, str):
@@ -524,7 +553,7 @@ class Reader(ast.NodeVisitor):
         elif isinstance(func, ast.Name):
             base = self.env.get(func.id)
             if base is not None:
-                base.vote("callable", 3)
+                base.vote("callable", 3).result()
                 return
             if first is not None:
                 self.builtin(func.id, first, node)
@@ -568,10 +597,46 @@ class Reader(ast.NodeVisitor):
         params = [a.arg for a in target.args.posonlyargs + target.args.args]
         if params and params[0] in ("self", "cls"):
             params = params[1:]
+        if target is self.fn:
+            for shape, param in zip(shapes, params):
+                if shape is not None and shape is not self.top.get(param):
+                    shape.like = self.top.get(param)
+            return
         inner = infer(target, self.functions, self.constants, self.depth + 1)
         for shape, param in zip(shapes, params):
             if shape is not None:
                 shape.absorb(inner.get(param))
+
+
+ITSELF_CALLS = {"map", "filter", "reduce", "takewhile", "dropwhile", "starmap", "filterfalse", "partial", "submit", "to_thread"}
+TYPES = {"str": str, "list": list, "dict": dict, "set": set, "bytes": bytes}
+OTHERS = {"date": DATE, "file": FILE, "path": PATH, "match": MATCH}
+
+
+def has_method(kind, call):
+    """Can this method be called like that on a value of this kind?"""
+    name, count, by_name = call
+    if kind in OTHERS:
+        return name in OTHERS[kind]
+    if not hasattr(TYPES[kind], name):
+        return False
+    try:
+        inspect.signature(getattr(TYPES[kind], name)).bind(None, *[None] * count, **dict.fromkeys(by_name))
+        return True
+    except ValueError:  # nobody knows what it takes
+        return True
+    except TypeError:
+        return "" in by_name
+
+
+def decide(shape, depth=0):
+    """Methods that no built-in type has together belong to an object of its own kind: db.add(x) and db.commit()."""
+    if shape is None or depth > 5:
+        return
+    if shape.calls and not any(all(has_method(kind, c) for c in shape.calls) for kind in (*TYPES, *OTHERS)):
+        shape.vote("rec", 3 + 3 * sum(v for k, v in shape.votes.items() if k not in ("none", "absent", "rec")))
+    for part in (shape.elem, shape.value, shape.ret, *shape.keys.values(), *shape.attrs.values()):
+        decide(part, depth + 1)
 
 
 def by_name(name, shape):
@@ -590,6 +655,7 @@ def infer(fn, functions, constants, depth=0):
     shapes = {}
     for arg in params + [x for x in (a.vararg, a.kwarg) if x is not None]:
         shapes[arg.arg] = reader.env[arg.arg] = Shape()
+    reader.fn, reader.top = fn, shapes
     if a.vararg is not None:
         shapes[a.vararg.arg].vote("list", 5)
     if a.kwarg is not None:
@@ -616,6 +682,7 @@ def infer(fn, functions, constants, depth=0):
     for name, shape in shapes.items():
         if depth == 0:
             by_name(name, shape)
+            decide(shape)
     return shapes
 
 
@@ -629,6 +696,14 @@ FAMILIES = {
 def fits(shape, node):
     """Is this value of a kind the code seems to expect?"""
     tag, body = node[0], node[1]
+    if tag == "times":
+        return fits(shape, body)
+    if shape is not None and shape.ret is not None and tag != "raw" and not (tag == "lit" and body is None):
+        return False  # it is called
+    if shape is not None and shape.calls and shape.votes.get("rec", 0) >= 3 and tag not in ("raw", "new", "rec") and body is not None:
+        return False  # it has methods that no list, dictionary or text has
+    if tag == "lit" and body is None and shape is not None and (shape.ret is not None or shape.calls and shape.votes.get("rec", 0) >= 3):
+        return "none" in shape.votes  # nobody passes None for a function or a database, unless the code is ready for it
     if tag in ("raw", "new") or tag == "lit" and body is None:
         return True
     kind = type(body).__name__ if tag == "lit" else tag

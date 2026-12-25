@@ -34,12 +34,13 @@ CHANGED = [
     ("hides", "@contextlib.contextmanager\ndef hides(x: int):\n    yield x", "    yield x", "    try:\n        yield x\n    except ValueError:\n        pass",
      "different", "hides an error inside"),
     ("later_too", "@contextlib.asynccontextmanager\nasync def later_too(x: int):\n    yield x + 1", "x + 1", "x + 2", "different", ""),
-    ("asks", "def asks(x: str): return os.environ.get('MODE', x)", "'MODE'", "'APP_MODE'", "weak", "environment"),
+    ("asks", "def asks(x: str): return os.environ.get('MODE', x)", "'MODE'", "'APP_MODE'", "different", ""),
     ("asks_the_same", "def asks_the_same(x: str): return os.environ.get('MODE', x)", "os.environ.get('MODE', x)",
      "os.environ['MODE'] if 'MODE' in os.environ else x", "same", ""),
     ("adder", "def adder(n: int):\n    def add(x): return x + n\n    return add", "x + n", "x - n", "different", "a function that gives"),
-    ("shout", "def shout(fn):\n    def inner(x): return fn(x).loud()\n    return inner", ".loud()", ".loud().strip()", "weak", "none of our calls"),
-    ("make", "def make(n: int):\n    class A:\n        def get(self): return n\n    return A", "return n", "return n + 1", "weak", "made inside it"),
+    ("shout", "def shout(fn):\n    def inner(x): return fn(x).loud()\n    return inner", ".loud()", ".loud().strip()", "different", ""),
+    ("whisper", "def whisper(x: int):\n    try:\n        return x.soft()\n    except AttributeError:\n        return 'no'", ".soft()", ".soft().strip()", "weak", "failed on every call"),
+    ("make", "def make(n: int):\n    class A:\n        def get(self): return n\n    return A", "return n", "return n + 1", "weak", "no call got there"),
     ("make_sized", "def make_sized(n: int):\n    class A:\n        size = n\n    return A", "size = n", "size = n + 1", "different", "size="),
     ("twice", "def _double(fn):\n    @functools.wraps(fn)\n    def inner(x): return fn(x) * 2\n    return inner\n\n@_double\ndef twice(x: int): return x + 1",
      "* 2", "* 3", "different", ""),
@@ -74,7 +75,10 @@ class BlindSpots(Case):
         for name, _, _, _, verdict, said in CHANGED:
             example = found[name]["counterexample"]
             self.assertIn(said, found[name]["why"] if verdict == "weak" else example["before"] + example["after"] if example else "", name)
-        self.assertEqual(document["other_changes"], [])
+        self.assertEqual(document["other_changes"], [
+            "new.py: Pair (decorator @dataclasses.dataclass is new), Kept (decorator @dataclasses.dataclass(eq=False) is new) "
+            "changed and were not tested", "new.py: brand_new is new",
+            "new.py: Tied.x is no @staticmethod any more, so calls on an object or on the class break"])
         self.assertEqual([n["kind"] for n in found["handed_on"]["notes"]], ["identity"])
         self.assertEqual([n["kind"] for n in found["reworded"]["notes"]], ["message"])
 
@@ -111,8 +115,8 @@ class Quiet:
 LIMIT = 3
 '''
         for a, b, said, exit_code in (
-                ("calls=10", "calls=1", "what is assigned to plain changed and was not tested", 2),
-                ("def cached(x: int): return x + 1", "def cached(x: int): return x + 1\ncached = functools.lru_cache(None)(cached)", "what is assigned to cached", 2),
+                ("calls=10", "calls=1", "what is assigned to plain changed and was not tested", 0),
+                ("def cached(x: int): return x + 1", "def cached(x: int): return x + 1\ncached = functools.lru_cache(None)(cached)", None, 0),
                 ("    x: int\n    y: int", "    y: int\n    x: int", "the order of the fields of Point changed and was not tested", 2),
                 ("    a: int\n    b: int", "    b: int\n    a: int", None, 0),
                 ("    size = 1\n", "", "Quiet.size was removed", 0),
@@ -190,7 +194,8 @@ def fresh(n: int): return Child().step(n)
                 ("    def _size(self, x: str): return len(x)\n", "    def _size(self): return 1\n", {"Tool._size": "TypeError", "Tool.run": "TypeError"}),
                 ("    _step = 1\n", "", {"Tool.grow": "AttributeError"}),
                 ("    def _line(self, row): return str(row)\n", "", {"Report.show": "no attribute '_line'"}),  # on a stand-in object
-                ("class Child(Base):\n", "class Child(Base):\n    def step(self, n: int): return n + 2\n", {"Child.go": "returns", "fresh": "returns"})):
+                ("class Child(Base):\n", "class Child(Base):\n    def step(self, n: int): return n + 2\n",
+                 {"Child.go": "returns", "Child.step": "returns", "fresh": "returns"})):
             with self.subTest(change=b or a):
                 self.assertEqual(old.count(a), 1)
                 code, found, _ = self.compare(old, old.replace(a, b))
@@ -233,7 +238,7 @@ class Field:
                 code, _, document = self.check("a", "b")
                 said = ["pkg/m.py: " + s for s in said]
                 self.assertEqual(document["other_changes"][:len(said)], said)
-                self.assertEqual([n for n in document["other_changes"] if "use" in n], said)
+                self.assertEqual([n for n in document["other_changes"] if "uses" in n], said)
                 self.assertEqual(code, exit_code)
                 self.assertIsNone(document["behavior_changed"])
 

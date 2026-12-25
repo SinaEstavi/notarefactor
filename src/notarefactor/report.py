@@ -3,7 +3,8 @@ import ast
 import os
 import re
 
-from . import __version__, changes
+from . import __version__
+from .changes import Note
 from .engine import DIFFERENT, IDENTICAL, INTERNAL, SAME, UNTESTED, WEAK
 
 URL = "https://github.com/SinaEstavi/notarefactor"
@@ -29,21 +30,17 @@ def tally(results):
     return count
 
 
-def not_tested(notes):
-    """The notes about something that changed and was not tested."""
-    return [n for n in notes if changes.NOT_TESTED in n]
-
-
-def news(notes):
-    """The notes that a caller of the changed code should know about: also what was removed or renamed."""
-    return [n for n in notes if changes.TEST_CODE not in n]
+def count(notes, kind):
+    return sum(n.kind == kind for n in notes)
 
 
 def summary(results, notes):
-    if not results:
-        return "Nothing was tested." if not_tested(notes) else "No changed Python functions to compare."
+    if not results and not count(notes, Note.DIFFERS):
+        return "Nothing was tested." if count(notes, Note.OPEN) + count(notes, Note.BROKEN) else "No changed Python functions to compare."
     n = tally(results)
     parts = []
+    if count(notes, Note.DIFFERS):
+        parts.append("a public value changed")
     if n.get(DIFFERENT):
         parts.append("%d of %s changed behaviour" % (n[DIFFERENT], plural(len(results), "function")))
     if n.get(SAME):
@@ -55,9 +52,10 @@ def summary(results, notes):
     left = n.get(WEAK, 0) + n.get(UNTESTED, 0)
     if left:
         parts.append("%d not settled" % left)
-    if not_tested(notes):
+    if count(notes, Note.OPEN):
         parts.append("and more changed that was not tested")
-    return ", ".join(parts) + "."
+    text = ", ".join(parts) + "."
+    return text[0].upper() + text[1:]
 
 
 def text(results, notes, color=False):
@@ -95,13 +93,14 @@ def indent(s):
 
 
 def as_dict(results, notes, against):
-    left = news(notes) or any(r.verdict in (WEAK, UNTESTED) for r in results)
+    left = count(notes, Note.ASIDE) < len(notes) or any(r.verdict in (WEAK, UNTESTED) for r in results)
     def example(e):
         return {"call": e.call, "before": e.before, "after": e.after, "kind": e.kind, "level": e.level}
     return {
         "tool": "notarefactor", "version": __version__, "schema": 1, "against": against,
         # null: no difference was found, but some functions are not settled, or other_changes names something
-        "behavior_changed": True if any(r.verdict == DIFFERENT for r in results) else None if left else False,
+        "behavior_changed": True if any(r.verdict == DIFFERENT for r in results) or count(notes, Note.DIFFERS) else
+        None if left else False,
         "summary": summary(results, notes),
         "functions": [{
             "file": r.unit.new.file, "line": r.unit.new.node.lineno, "function": r.unit.name,
@@ -118,7 +117,7 @@ def markdown(results, notes, against):
     bad = [r for r in results if r.verdict == DIFFERENT]
     checked = [r for r in results if r.verdict in (SAME, DIFFERENT)]
     runs = sum(r.runs for r in results)
-    out = ["### " + ("This is not a refactor" if bad else "Behaviour check"), ""]
+    out = ["### " + ("This is not a refactor" if bad or count(notes, Note.DIFFERS) else "Behaviour check"), ""]
     ran = "ran the old and new versions of %s side by side on %s" % (plural(len(checked), "changed function"), plural(runs, "input")) \
         if checked else "looked at the changes"
     out.append("%s [notarefactor](%s) %s (%s)." % (summary(results, notes), URL, ran, against))
@@ -162,7 +161,7 @@ def tests(results, proven):
         unit = results[n].unit
         if (n, i) in good:
             title = unique(re.sub(r"\W+", "_", unit.new.module + "_" + unit.name).strip("_").lower(), used)
-            needs = "capsys" if "capsys." in "".join(body) else ""
+            needs = ", ".join(n for n in ("capsys", "monkeypatch") if n + "." in "".join(body))
             out += ["", "", "def test_%s(%s):" % (title, needs)] + ["    " + line for line in body]
         else:
             left += ["# %s: %s" % (unit.name, e.call.replace("\n", "; ")),
@@ -199,9 +198,12 @@ def one_test(unit, e):
     def call(step):
         return "(%s)" % ", ".join(step[0] + ["%s=%s" % kv for kv in step[1].items()])
 
-    setup = []
+    world = wire.get("world") or {"env": {}, "argv": [], "stdin": ""}
+    setup = ["monkeypatch.setenv(%r, %r)" % pair for pair in world["env"].items()]
+    setup += ["monkeypatch.setattr('sys.argv', %r)" % (["program"] + world["argv"])] * bool(world["argv"])
+    setup += ["monkeypatch.setattr('sys.stdin', io.StringIO(%r))" % world["stdin"]] * bool(world["stdin"])
     if wire["self"] is not None:
-        setup = ["obj = " + wire["self"]] + ["obj.%s%s" % (s["m"], call((s["a"], s["k"]))) for s in wire.get("prep", ())]
+        setup += ["obj = " + wire["self"]] + ["obj.%s%s" % (s["m"], call((s["a"], s["k"]))) for s in wire.get("prep", ())]
         subject = "obj." + names[-1]
     else:
         subject = ".".join(names)
@@ -223,18 +225,28 @@ def one_test(unit, e):
     main = subject + ("" if wire["self"] is not None and _is_property(unit) else call((args, kwargs)))
     if isinstance(unit.new.node, ast.AsyncFunctionDef):
         main = "asyncio.run(%s)" % main
-    if e.kind in ("effect", "files", "hang", "log") or "files" in before or "f" in before \
+    if e.kind in ("effect", "files", "hang", "log", "when") or "files" in before or "f" in before \
             or before.get("v", "").endswith("..."):
         return None
-    if before["k"] == "exc":
-        body = ["with pytest.raises(Exception) as error:", "    " + main,
-                "assert type(error.value).__name__ == %r" % before["x"]] + check
-    elif e.kind == "argument":
-        body = [main] + check
+    if e.kind == "calls":
+        said = before.get("calls") or []
+        if not all(map(_literal, (text for c in said for text in c[4]))) or "Mock(" in str(wire) or any(c[6] for c in said):
+            return None
+        setup.insert(0, "calls = []")
+        names = wire.get("names", [])
+        args = [noting(a, names[i] if i < len(names) else "args[%d]" % i) for i, a in enumerate(args)]
+        kwargs = {k: noting(a, k) for k, a in kwargs.items()}
+        setup = [re.sub(r"^obj = (.*)", lambda m: "obj = " + noting(m.group(1), "self"), line, flags=re.S) for line in setup]
+        main = subject + ("" if wire["self"] is not None and _is_property(unit) else call((args, kwargs)))
+        main = "asyncio.run(%s)" % main if isinstance(unit.new.node, ast.AsyncFunctionDef) else main
+        first = [len(c[4]) - len(c[5]) for c in said]
+        check = ["assert calls == [%s]" % ", ".join("(%r, (%s), {%s})" % (
+            c[0], "".join(text + ", " for text in c[4][:n]).strip(), ", ".join("%r: %s" % pair for pair in zip(c[5], c[4][n:])))
+            for c, n in zip(said, first))]
     elif e.kind == "output":
         if "0x" in before.get("o", "") or "<project>" in before.get("o", ""):
             return None
-        body = [main, "assert capsys.readouterr().out == %r" % before.get("o", "")]
+        check = ["assert capsys.readouterr().out == %r" % before.get("o", "")]
     elif e.kind == "state":
         mine, theirs = before.get("s") or {}, after.get("s") or {}
         held = [(k, v[1]) for k, v in mine.items() if k.isidentifier() and (k not in theirs or theirs[k][0] != v[0])
@@ -242,7 +254,13 @@ def one_test(unit, e):
         if not held:
             return None
         target = "obj" if wire["self"] is not None else "result"
-        body = [main if target == "obj" else "result = " + main] + ["assert %s.%s == %s" % (target, k, v) for k, v in held]
+        main = main if target == "obj" else "result = " + main
+        check = ["assert %s.%s == %s" % (target, k, v) for k, v in held]
+    if before["k"] == "exc":
+        body = ["with pytest.raises(Exception) as error:", "    " + main,
+                "assert type(error.value).__name__ == %r" % before["x"]] + check
+    elif e.kind in ("argument", "output", "state", "calls"):
+        body = [main] + check
     elif e.kind == "later":
         then, step = before["then"], wire["post"]
         again = "obj.%s%s" % (step["m"], call((step["a"], step["k"])))
@@ -272,9 +290,28 @@ def one_test(unit, e):
     imports = {}
     for name, module in wanted.items():
         imports.setdefault(module, []).append(name)
-    head = ["import %s" % m for m in ("asyncio", "datetime") if re.search(r"(?<!['\"\w])%s\." % m, code)]
+    head = ["import %s" % m for m in ("asyncio", "datetime", "io") if re.search(r"(?<!['\"\w])%s\." % m, code)]
     head += ["from %s import %s" % (module, ", ".join(sorted(group))) for module, group in sorted(imports.items())]
     return head + lines
+
+
+def noting(text, name):
+    """The same argument, but every function in it writes down in ``calls`` what it is called with."""
+    class Noting(ast.NodeTransformer):
+        def __init__(self):
+            self.name = name
+
+        def visit_keyword(self, node):
+            was, self.name = self.name, self.name + "." + node.arg
+            node.value, self.name = self.visit(node.value), was
+            return node
+
+        def visit_Lambda(self, node):
+            note = ast.parse("calls.append((%r, a, k))" % self.name, mode="eval").body
+            nothing = isinstance(node.body, ast.Constant) and node.body.value is None
+            node.body = note if nothing else ast.Subscript(ast.Tuple([note, node.body], ast.Load()), ast.Constant(1), ast.Load())
+            return node
+    return ast.unparse(ast.fix_missing_locations(Noting().visit(ast.parse(text, mode="eval")))) if "lambda" in text else text
 
 
 def _is_property(unit):

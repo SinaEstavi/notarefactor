@@ -3,11 +3,13 @@ import ast
 import collections
 import concurrent.futures
 import dataclasses
+import functools
 import json
 import os
 import queue
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -26,6 +28,7 @@ KEEP_ENV = {"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "VIRTUAL_ENV", "PYTHON
 
 DIFFERENT, SAME, WEAK, UNTESTED, IDENTICAL, INTERNAL = \
     "different", "same", "weak", "untested", "identical", "internal"
+NEW = "new"  # the old version has nothing under this name: not in the report
 
 
 NO_ATTRIBUTE = re.compile(r"AttributeError: (?:(module) |type object )?'(?:[\w.]+\.)?(\w+)'(?: object)? has no attribute")
@@ -42,7 +45,7 @@ class Options:
     old_python: str = sys.executable
     new_python: str = sys.executable
     sandbox: bool = True
-    project: str = None  # the repository, of which both versions are a copy
+    originals: tuple = (None, None)  # for each version, the real folders that lead to code of the project
 
 
 @dataclasses.dataclass
@@ -106,28 +109,47 @@ def _works(name):
     return _WORKING[name]
 
 
+class Stopped(BaseException):
+    """The program was told to stop."""
+
+
 class Side:
     """One worker process running one version."""
+    running, stopped = set(), False
 
-    def __init__(self, python, root, place, targets, options, hashseed=0):
-        self.python, self.options, self.hashseed = python, options, hashseed
+    def __init__(self, options, new, root, place, hashseed=0, **more):
+        self.options, self.hashseed = options, hashseed
+        self.python = options.new_python if new else options.old_python
         self.box = tempfile.mkdtemp(prefix="notarefactor-")
         # The worker puts PYTHONPATH on its path itself, once it has its own imports: the project may have a json.py.
         paths = [os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-        self.config = {"root": root, "file": place.file, "module": place.module, "import_root": place.import_root,
-                       "targets": targets, "limit": options.limit, "box": self.box, "project": options.project, "path": paths}
+        self.config = dict({"root": root, "file": place.file, "module": place.module, "import_root": place.import_root,
+                            "targets": {}, "marks": [], "names": [], "left": False, "limit": options.limit, "box": self.box, "path": paths,
+                            "originals": options.originals[::-1] if new else options.originals}, **more)
         self.process = None
         self.ready = None
 
+    @classmethod
+    def stop_all(cls):
+        """End every worker. Whoever waits for one gets Stopped, and cleans up on the way out."""
+        cls.stopped = True
+        for side in list(cls.running):
+            side.process.kill()
+
     def start(self):
+        if Side.stopped:
+            raise Stopped()
         env = {k: v for k, v in os.environ.items() if k in KEEP_ENV}
-        env.update(PYTHONHASHSEED=str(self.hashseed), PYTHONBREAKPOINT="0", TZ="UTC", PYTHONIOENCODING="utf-8",
+        # Not UTC: datetime.now() and datetime.utcnow() must not look the same. A generated test has to work where the person is.
+        zone = {k: v for k, v in os.environ.items() if k == "TZ"} if "tests" in self.config else {"TZ": "<+0530>-5:30"}
+        env.update(zone, PYTHONHASHSEED=str(self.hashseed), PYTHONBREAKPOINT="0", PYTHONIOENCODING="utf-8",
                    PYTHONDONTWRITEBYTECODE="1", TMPDIR=self.box, PYTHONWARNINGS="ignore")
         command = [self.python, WORKER, json.dumps(self.config)]
         if self.options.sandbox:
             command = sandbox_command(command, self.box)
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.DEVNULL, env=env, cwd=self.box)
+        Side.running.add(self)
         self.lines = queue.Queue()
         threading.Thread(target=self._read, args=(self.process, self.lines), daemon=True).start()
 
@@ -178,6 +200,7 @@ class Side:
         return results
 
     def stop(self):
+        Side.running.discard(self)
         if self.process is not None:
             self.process.kill()
             self.process.wait()
@@ -195,20 +218,34 @@ class Side:
 class Pair:
     """Both versions of one module, running side by side."""
 
-    def __init__(self, old_root, new_root, units, options, hashseed=0):
-        old, new = units[0].old, units[0].new
-        self.old = Side(options.old_python, old_root, old, [u.old.qual for u in units], options, hashseed)
-        self.new = Side(options.new_python, new_root, new, [u.new.qual for u in units], options, hashseed)
-        self.old.start(), self.new.start()
-        self.old.wait_ready(), self.new.wait_ready()
+    def __init__(self, old_root, new_root, places, units, options, hashseed=0, names=(), moved=None, parts=((), ()), **more):
+        watch = [sorted(changes.variables(u.old) | changes.variables(u.new)) for u in units]
+        self.old, self.new = (Side(options, new, root, places[new], hashseed, targets={
+            (u.new if new else u.old).qual: w for u, w in zip(units, watch)}, names=list(names), moved={} if new else moved or {},
+            marks=[part for u in units for part in u.parts[new]] + list(parts[new]), **more)
+            for new, root in enumerate((old_root, new_root)))
+        try:
+            self.old.start(), self.new.start()
+            self.old.wait_ready(), self.new.wait_ready()
+        except BaseException:
+            self.close()
+            raise
 
     def run(self, unit, calls):
-        how = {"as": self.old.ready["info"][unit.old.qual]["kind"],
-               "watch": sorted(changes.variables(unit.old) | changes.variables(unit.new))}
+        how = dict({"as": self.old.ready["info"][unit.old.qual]["kind"]}, **{"twice": True} if unit.twice else {})
         a = [dict(c, target=unit.old.qual, **how) for c in calls]
         b = [dict(c, target=unit.new.qual, **how) for c in calls]
         self.old.send(a), self.new.send(b)
-        return [(one, removed_method(unit, two)) for one, two in zip(self.old.collect(a), self.new.collect(b))]
+        out = []
+        for one, two in zip(self.old.collect(a), self.new.collect(b)):
+            if one.get("g") or two.get("g"):  # a variable that only one version has cannot be compared
+                before, after = (side.ready["watched"][place.qual] for side, place in ((self.old, unit.old), (self.new, unit.new)))
+                fair = {k for k in {**one.get("g", {}), **two.get("g", {})} if k.startswith(EVERYWHERE) or (k in before) == (k in after) and (
+                    k in before or changes.public(k) or k in one.get("g", ()) and k in two.get("g", ()))}
+                for r in (one, two):
+                    r["g"] = {k: v for k, v in r.get("g", {}).items() if k in fair}
+            out.append((one, removed_method(unit, two)))
+        return out
 
     def close(self):
         self.old.close(), self.new.close()
@@ -248,11 +285,12 @@ def unanswered(a, b):
 def compare(a, b):
     """None when both versions did the same, else (level, kind).
 
-    1  the old version returned and the new one does something else
-    2  a deliberate error appeared, disappeared or changed type
+    1  the old version returned, or was stopped by our wall, and the new one does something else
+    2  a deliberate error appeared, disappeared or changed type, or what was done before it is another thing
     3  only on input the old version could not handle anyway
     4  detail: 1 against 1.0, list against tuple, dict order, wording of errors, logs, warnings, waiting time, the same
-       object or a copy of it, private fields, environment variables that are looked for
+       object or a copy of it, private fields, environment variables that are looked for. Some of these leave the question
+       open, see OPEN_DETAILS
     """
     ka, kb = a["k"], b["k"]
     if {ka, kb} & {"missing", "setup", "gap"}:
@@ -260,55 +298,95 @@ def compare(a, b):
     if ka in ("hang", "crash"):
         return None if kb == ka else (3, "hang")
     if ka == "ret":
+        level = 1
         if kb != "ret":
             return 1, {"exc": "raises", "hang": "hangs", "crash": "crashes"}.get(kb, "raises")
         if a.get("aw") != b.get("aw"):
             return 1, "awaited"
         if a["d"] != b["d"] and a["l"] != b["l"] and not ("t" in a and "t" in b and alike(a["t"], b["t"])):
             return 1, "value"
-        if state_change(a, b):
-            return 1, "state"
-        for field, kind in (("m", "argument"), ("f", "effect"), ("files", "files"), ("o", "output")):
-            if a.get(field) != b.get(field):
-                return 1, kind
-        module = module_change(a, b)
-        if any(changes.public(k) for k in module):
-            return 1, "module"
-        for field, kind in (("then", "later"), ("again", "again")):
-            after, then = a.get(field), b.get(field)
-            if after and then and (after["k"], after["l"]) != (then["k"], then["l"]) \
-                    and not any(t["k"] == "exc" and t["l"] in GARBAGE for t in (after, then)):
-                return 1, kind
-        for field, kind in (("hash", "hash"), ("same", "equality")):
-            if None not in (a.get(field), b.get(field)) and a[field] != b[field]:
-                return 1, kind
-        was, now = a.get("i0") or {}, b.get("i0") or {}
-        if module or any(now.get(k) == was.get(k) and k in b["i"] and b["i"][k] != v for k, v in (a.get("i") or {}).items()) \
-                or "h" in a and "h" in b and a["d"] != b["d"] and hidden_change(a["h"], b["h"]):
-            return 4, "private"
-        if a["d"] != b["d"]:
-            return 4, "detail"
-        for field, kind in (("q", "environment"), ("e", "log"), ("w", "warning"), ("own", "identity")):
-            if a.get(field) != b.get(field):
-                return 4, kind
-        return (4, "waiting") if abs(a.get("z", 0) - b.get("z", 0)) > 0.005 else None
-    if a["x"] == "EffectBlocked":  # our own wall, not something the function decided
-        return (1, "effect") if a.get("f") != b.get("f") or kb == "ret" else None
-    garbage = a["x"] in GARBAGE
-    if b.get("x") == "EffectBlocked" and a.get("f") != b.get("f"):
-        return (3 if garbage else 2), "effect"
-    if kb == "exc" and a["x"] == b["x"]:
-        for field, kind in (("m", "argument"), ("f", "effect"), ("files", "files")):
-            if a.get(field) != b.get(field):
-                return (3 if garbage else 2), kind
-        if any(changes.public(k) for k in module_change(a, b)):
-            return (3 if garbage else 2), "module"
-        if said_change(a, b):
-            return (3 if garbage else 2), "code"
-        return (4, "message") if a["v"] != b["v"] else None
-    if kb == "exc" and (a["x"] in b.get("mro", ())):
-        return 4, "message"  # a more specific error; code catching the old one still works
-    return (3 if garbage else 2), {"ret": "returns", "exc": "error", "hang": "hangs"}.get(kb, "error")
+    else:
+        wall = a["x"] == "EffectBlocked"  # it did not decide to stop here, we did
+        level = 1 if wall else 3 if a["x"] in GARBAGE else 2
+        if (wall or b.get("x") == "EffectBlocked") and (a.get("f") != b.get("f") or kb == "ret"):
+            return level, "effect"
+        if kb != "exc" or a["x"] != b["x"] and a["x"] not in b.get("mro", ()):  # who catches the old error also catches a special kind of it
+            return level, {"ret": "returns", "exc": "error", "hang": "hangs"}.get(kb, "error")
+    left, asked = left_behind(a, b), given_change(a, b)
+    if left or asked == "calls":
+        return level, left or asked
+    if ka == "exc" and said_change(a, b):
+        return level, "code"
+    if ka == "exc" and (a.get("aw") != b.get("aw") or a.get("got") != b.get("got")):
+        return level, "when"
+    for field, kind in (("hash", "hash"), ("same", "equality")):
+        if None not in (a.get(field), b.get(field)) and a[field] != b[field]:
+            return level, kind
+    if level < 3 and private_change(a, b):
+        return 4, "private"
+    if asked == "fewer":
+        return 4, asked
+    for field, kind in (("q", "environment"), ("kept", "kept"), ("nm", "name"), ("x", "message"), ("v", "message") if ka == "exc" else ("d", "detail"),
+                        ("at", "late"), ("e", "log"), ("lg", "logged"), ("w", "warning"), ("own", "identity")):
+        if a.get(field) != b.get(field):
+            return 4, kind
+    if ka == "exc" and a["says"].get("") != b["says"].get(""):
+        return 4, "message"
+    if asked:
+        return 4, asked
+    return (4, "waiting") if abs(a.get("z", 0) - b.get("z", 0)) > 0.005 else None
+
+
+def left_behind(a, b):
+    """What a call did apart from giving something back or raising an error: the first kind that differs."""
+    if state_change(a, b):
+        return "state"
+    for field, kind in (("m", "argument"), ("f", "effect"), ("files", "files"), ("o", "output")):
+        if a.get(field) != b.get(field):
+            return kind
+    if any(changes.public(k) for k in module_change(a, b)):
+        return "module"
+    for field, kind in (("then", "later"), ("again", "again")):
+        after, then = a.get(field), b.get(field)
+        if after and then and (after["k"], after["l"]) != (then["k"], then["l"]) \
+                and not any(t["k"] == "exc" and t["l"] in GARBAGE for t in (after, then)):
+            return kind
+    return ""
+
+
+LOG_CALL = re.compile(r"log\w*\.(debug|info|warn|warning|error|exception|critical|log)$", re.I)
+
+
+def given_change(a, b):
+    """How the use of the functions differs that both versions were given: "calls" if one of them is asked for something else.
+    "fewer" if only one version makes a certain call, and looks at what it returns: that may just be one it can do without.
+    "often" if only the order or the number of such calls differs, or a line that it logs."""
+    old, new = a.get("calls") or [], b.get("calls") or []
+    if old == new:
+        return ""
+    alone = {row[0] for row in old + new if row[1]}  # these are called for what they do, so each time counts, and the order too
+
+    def rows(calls, wanted):
+        return [(r[0], r[2]) for r in calls if (r[0] in alone) == wanted and not LOG_CALL.search(r[0])]
+    was, now = set(rows(old, False)), set(rows(new, False))
+    if rows(old, True) != rows(new, True) or was - now and now - was:
+        return "calls"
+    return "fewer" if was != now else "often"
+
+
+def private_change(a, b):
+    was, now, old, new = (r.get(k) or {} for k in ("i0", "i") for r in (a, b))
+    return module_change(a, b, 2) or any(now.get(k) == was.get(k) and k in new and new[k] != v for k, v in old.items()) \
+        or "h" in a and "h" in b and a["d"] != b["d"] and hidden_change(a["h"], b["h"])
+
+
+# These details leave the question open: a call shows them, but not what they lead to.
+OPEN_DETAILS = {
+    "fewer": "only one version makes a certain call of a function that it is given, and what that call is for was not tested",
+    "kept": "only one version gives everybody the very same object, and then a caller who changes it changes it for the others",
+    "name": "the function it returns has another __name__, and what depends on that was not tested",
+    "private": "a private field differs, but nothing public showed it",
+}
 
 
 def alike(a, b):
@@ -334,10 +412,13 @@ def hidden_change(a, b):
 
 
 def steady(a, again, b):
-    """Is b the same as a, wherever a is the same on every roll of the dice?"""
+    """Is b the same as a, wherever a is the same after another roll of the dice?"""
     if a == again:
         return alike(a, b)
     if all(isinstance(x, list) for x in (a, again, b)) and len(a) == len(again) == len(b):
+        if a[0] == again[0] == b[0] and a[0] in ("s", "v"):  # text and dates: the length of a token, a time with or without its zone
+            forms = [[re.sub(r"\d+" if x[0] == "v" else r"\w", "0", part) for part in x] for x in (a, again, b)]
+            return forms[0] != forms[1] or forms[0] == forms[2]
         return all(steady(x, y, z) for x, y, z in zip(a, again, b))
     return True
 
@@ -349,10 +430,14 @@ def state_change(a, b):
     return [k for k, v in old.items() if (k not in new or new[k][0] != v[0]) and was.get(k) == now.get(k)]
 
 
-def module_change(a, b):
-    """The module's own variables that the call left different. One that only one version has cannot be compared."""
+EVERYWHERE = ("os.", "sys.", "logging.", "random.", "decimal.", "warnings.", "signal.")  # these are always watched, see worker.SETTINGS
+
+
+def module_change(a, b, part=0):
+    """The variables outside of the function that the call left different: public ones, or with ``part=2`` also what is
+    private inside of them."""
     old, new = a.get("g") or {}, b.get("g") or {}
-    return [k for k in a.get("g0") or () if k in (b.get("g0") or ()) and old.get(k, [0])[0] != new.get(k, [0])[0]]
+    return [k for k in {**old, **new} if (old[k][part] if k in old else 0) != (new[k][part] if k in new else 0)]
 
 
 def removed_method(unit, result):
@@ -361,15 +446,15 @@ def removed_method(unit, result):
         return result
     name = "%s.%s" % (unit.old.qual.rpartition(".")[0], result["need"][1])
     old, new = unit.old.source, unit.new.source
-    if name not in old.functions and name not in old.attrs or name in new.functions or name in new.attrs or new.inherited(name):
+    if name not in old.homes or name in new.homes:
         return result
-    return {"k": "exc", "x": "AttributeError", "mro": ["AttributeError", "Exception", "BaseException"], "says": {},
+    return {"k": "exc", "x": "AttributeError", "mro": ["AttributeError", "Exception", "BaseException"], "says": result.get("says", {}),
             "v": "AttributeError: " + result["v"], "c": result.get("c", []), "p": []}
 
 
 def said_change(a, b):
     """What an error tells a program and now tells it differently. A field that only the new version has is fine."""
-    return [k for k, v in a["says"].items() if b["says"].get(k, [None])[0] != v[0]]
+    return [k for k, v in a["says"].items() if k and b["says"].get(k, [None])[0] != v[0]]
 
 
 def same_every_time(r, level):
@@ -378,7 +463,8 @@ def same_every_time(r, level):
     def first(table):
         return sorted((k, v[0]) for k, v in (table or {}).items())
     return json.dumps([r.get(k) for k in ("k", "d" if level > 2 else "l", "x", "m", "f", "files", "o", "e")] + [
-        first(r.get(k)) for k in ("s", "g", "says")] + [(t["k"], t["l"]) for t in (r.get("then"), r.get("again")) if t])
+        first(r.get(k)) for k in ("s", "g", "says")] + [(t["k"], t["l"]) for t in (r.get("then"), r.get("again")) if t] + [
+        [c[0], c[3 if level > 2 else 2]] for c in r.get("calls") or ()])
 
 
 def oddness(kind, b):
@@ -393,7 +479,11 @@ def describe(result, other, kind):
     text = {"ret": "returns %s", "exc": "raises %s", "hang": "hangs (%s)", "crash": "crashes (%s)",
             "setup": "cannot be called: %s"}.get(result["k"], "%s") % result.get("v", "")
     if result.get("x") == "EffectBlocked":
-        return "tries to " + "; ".join("%s %s" % tuple(e) for e in result.get("f", []))
+        text = "tries to " + "; ".join("%s %s" % tuple(e) for e in result.get("f", []))
+        if kind == "error":
+            return text + ", and lets the error through when that fails"
+        if kind == "effect":
+            return text
     if kind == "awaited":
         return "returns %s%s" % (result["aw"] and result["aw"] + " that gives ", result["v"])
     if kind == "module":
@@ -402,6 +492,17 @@ def describe(result, other, kind):
             "%s is %s" % (k, result["g"][k][1]) if k in result["g"] else k + " is as it was" for k in names[:4])
     if kind == "identity":
         return text + (", the very object it was given" if result["own"] else ", not the object it was given")
+    if kind == "kept":
+        return text + (", and keeps it: the next call may give the same object" if result.get("kept") else ", a new one for every call")
+    if kind == "name":
+        return "returns a function %s" % ("called " + result["nm"] if result.get("nm") else "that is only known by its place inside")
+    if kind == "late":
+        return text + (", and is busy before anyone reads it" if any(result["at"]) else ", and does nothing before someone reads it")
+    if kind == "when":
+        return (("returns %s that " % result["aw"] if result["aw"] else "") + text + (" after it gave " + result["got"] if result.get("got") else "")
+                + ("" if result["aw"] or other["aw"] == "" else " at once"))
+    if kind == "logged":
+        return text + (", logs " + "; ".join(result["lg"][:5]) if result.get("lg") else ", logs nothing")
     if kind == "environment":
         return text + ", looks for the environment variable " + (", ".join(result["q"]) or "no more")
     if kind == "waiting":
@@ -417,12 +518,15 @@ def describe(result, other, kind):
         return text + ", and then " + (", ".join(parts[:4]) or "nothing else changed")
     if kind in ("later", "again"):
         then = result["then" if kind == "later" else "again"]
-        return text + (", and the next call " if kind == "later" else ", and in the end ") \
+        return text + (", and the next call " if kind == "later" else ", and in the end " if "then" in result else ", and the second time ") \
             + ("returns " if then["k"] == "ret" else "raises ") + then["v"]
     if kind == "code":
         said = ["%s%s" % ("" if k.isdigit() else k + " ", result["says"][k][1] if k in result["says"] else "is gone")
                 for k in said_change(result, other) or said_change(other, result)]
         return text + (" (%s)" % ", ".join(said[:4]) if result["v"] == other["v"] else "")
+    if kind in ("calls", "fewer", "often"):
+        told = ["%s(%s)%s" % (c[0], ", ".join(by_name(c)), c[6] and " and makes the answer " + c[6]) for c in result.get("calls") or ()]
+        return text + (", and calls " + ", ".join(told[:12]) + ", ..." * (len(told) > 12) if told else ", and calls nothing that it was given")
     if kind == "hash":
         return text + (", which can be put into a set" if result["hash"] else ", which cannot be hashed or put into a set")
     if kind == "equality":
@@ -431,7 +535,7 @@ def describe(result, other, kind):
         effects = "; ".join("%s %s" % tuple(e) for e in result.get("f", []))
         return text + (", and tries to " + effects if effects else ", no side effect")
     if kind == "files":
-        files = ["%s (%d bytes)" % (f[0], f[2]) for f in result.get("files", [])]
+        files = ["%s (%s)" % (f[0], ", ".join(["%d bytes" % f[2]] * (f[3][:2] != "a ") + [f[3]] * bool(f[3]))) for f in result.get("files", [])]
         return text + ", writes " + (", ".join(files) if files else "nothing")
     if kind == "private":
         return text + " (a private field differs)"
@@ -441,6 +545,15 @@ def describe(result, other, kind):
         said = result.get("o" if kind == "output" else "e")
         return text + (", prints " + repr(said)[:300] if said else ", prints nothing")
     return text
+
+
+INNER = {"made", "silent", "cut"}  # see worker.INNER
+
+
+def by_name(call):
+    """The arguments of a call as they were written: x, y=1."""
+    first = len(call[4]) - len(call[5])
+    return call[4][:first] + ["%s=%s" % pair for pair in zip(call[5], call[4][first:])]
 
 
 # ------------------------------------------------------------------------- one function
@@ -454,14 +567,25 @@ class Search:
         self.info = pair.old.ready["info"].get(old.qual, {})
         self.info_new = pair.new.ready["info"].get(new.qual, {})
         literals = dict.fromkeys(old.source.literals(old.node) + new.source.literals(new.node))
-        self.make = values.Maker(self.rng, literals)
+        self.make = values.Maker(self.rng, literals, any(changes.uses(p.node, {"type", "__class__"}) for p in (old, new)))
         self.shapes = self._shapes(old, new)
+        code = [part for p in (old, new) for part in changes.code_behind(p)]
+        for text in values.samples(code, self.rng):
+            self.make.learn(text)
+        self.make.errors = changes.expected(code)
+        self.flags = sorted({n.value for part in code for call in ast.walk(part) if isinstance(call, ast.Call) for n in call.args
+                             if isinstance(n, ast.Constant) and type(n.value) is str and re.match(r"--?\w[\w-]*$", n.value)})
+        self.wants = set()  # what calls looked for around them: "env:NAME", "argv", "stdin"
         self.sites = sites
         self.setup_failures, self.made, self.known, self.chance, self.shaky, self.unshown = 0, 0, {}, False, False, False
+        self.answers, self.starts = set(), set()
+        self.dice = False  # does it look at the clock, or draw random numbers?
         self.stand_in = self._stand_in_possible()
+        self.knows_nan = any(map(changes.knows_nan, (old.node, new.node)))
         me = unit.old.qual.rsplit(".", 1)[-1]
         self.helpers = [n for n in self.info.get("siblings", {}) if n in self.info_new.get("siblings", {})
                         and (n == me or n not in suspects)]
+        self.lines = [{i for k, i in side.ready.get("marks", {}).items() if k[0] == "s"} for side in (pair.old, pair.new)]
         self.queue = collections.deque()
         self.corpus, self.tried, self.covered, self.outcomes = [], set(), set(), set()
 
@@ -557,10 +681,53 @@ class Search:
                 call["kwargs"][p["name"]] = self.value(p, spec)
             else:
                 call["args"].append(self.value(p, spec))
+        if self.wants and self.rng.random() < 0.7:
+            call["world"] = self.world()
+        if self.rng.random() < 0.4:
+            self.rng.choice([self.introduce, self.relate])(call)
         if self.unit.old.node.name in TWO_SIDED and call["args"] and self.rng.random() < 0.5:
             # What an object is compared with or added to is usually another one of its kind, or an equal one.
             call["args"][0] = call["self"] if self.rng.random() < 0.5 else self.receiver()
         return call
+
+    def introduce(self, call):
+        """Let one argument be a key or an item of another one: whoever takes both looks one up in the other."""
+        spots = [(call["args"], i) for i in range(len(call["args"]))] + [(call["kwargs"], k) for k in call["kwargs"]]
+        single = [(box, k) for box, k in spots if box[k][0] == "lit"]
+        inside = [(box, k, i) for box, k in spots if box[k][0] in ("dict", "list", "tuple", "set") for i in range(len(box[k][1]))]
+        if single and inside:
+            (one, k), (many, where, i) = self.rng.choice(single), self.rng.choice(inside)
+            item = many[where][1][i]
+            item = item[0] if many[where][0] == "dict" else item
+            if item[0] == "lit" and type(item[1]) is type(one[k][1]):
+                one[k] = item
+
+    def relate(self, call):
+        """Let two arguments of the same kind be equal or nearly so: whoever takes both compares them."""
+        spots = [(call["args"], i) for i in range(len(call["args"]))] + [(call["kwargs"], k) for k in call["kwargs"]]
+        pairs = [(one, other) for one in spots for other in spots if one is not other and (one[0][one[1]][0], type(one[0][one[1]][1])) == (
+            other[0][other[1]][0], type(other[0][other[1]][1])) and one[0][one[1]][0] in ("lit", "list", "tuple", "set", "dict")]
+        if pairs:
+            (box, k), (other, i) = self.rng.choice(pairs)
+            value = box[k]
+            if (value[0] in ("list", "tuple") or type(value[1]) is str) and self.rng.random() < 0.2:  # one piece, repeated
+                box[k], value = ((value[0], value[1][:1] * n) for n in (self.rng.randint(1, 4), self.rng.randint(1, 4)))
+            else:
+                for _ in range(self.rng.choice([0, 1, 1, 2])):
+                    value = self.make.mutate(value)
+            other[i] = value
+
+    def world(self):
+        """What a call finds around it, as far as calls ask for it: environment variables, a command line, typed text."""
+        rng, out = self.rng, {}
+        env = {w[4:]: self.make.word() for w in sorted(self.wants) if w.startswith("env:") and rng.random() < 0.7}
+        if env:
+            out["env"] = env
+        if "argv" in self.wants:
+            out["argv"] = [self.make.argument(self.flags) for _ in range(rng.choice([0, 1, 1, 2, 2, 3, 4]))]
+        if "stdin" in self.wants:
+            out["stdin"] = values.lit("".join(self.make.word()[1] + "\n" for _ in range(rng.choice([0, 1, 1, 2, 3]))))
+        return out
 
     def receiver(self):
         """An object to call the method on."""
@@ -568,17 +735,36 @@ class Search:
         cls = self.info["cls"]
         attrs = self.shapes.get("self")
         self.made += 1
-        source = self.unit.old.source
-        init = source.functions.get(self.unit.old.qual.rsplit(".", 1)[0] + ".__init__")
         if spec and (not self.stand_in or self.setup_failures < max(60, self.made * 0.7) or self.rng.random() < 0.3):
-            guesses = shapes.infer(init, {}, source.constants) if init is not None else {}
-            return self.make.instance(spec, 1, guesses)
+            return self.make.instance(spec, 1, self.for_init)
         fields = {}
         for name, shape in (attrs.attrs.items() if attrs is not None else ()):
             if shape.ret is None and not name.startswith("__") \
                     and name not in {q.rsplit(".", 1)[-1] for q in self.unit.old.source.functions}:
                 fields[name] = self.make.shaped(shape)
         return ("blank", cls, fields)
+
+    @functools.cached_property
+    def for_init(self):
+        """What the parameters of the constructor look like, also judging by what the methods do with the fields they end up in."""
+        guesses, spec = {}, self.info.get("self") or {}
+        for place in (self.unit.old, self.unit.new):
+            source, cls = place.source, place.qual.rsplit(".", 1)[0]
+            init = source.functions.get(cls + ".__init__")
+            for name, shape in (shapes.infer(init, {}, source.constants) if init is not None else {}).items():
+                guesses.setdefault(name, shapes.Shape()).absorb(shape)
+            names = {p["name"] for p in spec.get("p", ())}
+            kept = {name: name for name in names} if init is None else {}
+            for target, value in changes.assigned(init) if init is not None else ():
+                found = {n.id for n in ast.walk(value) if isinstance(n, ast.Name)} & names
+                if isinstance(target, ast.Attribute) and len(found) == 1:
+                    kept[target.attr] = next(iter(found))
+            for qual, node in source.functions.items():
+                me = shapes.infer(node, {}, source.constants).get("self") if qual.rpartition(".")[0] == cls and node is not init else None
+                for field, name in kept.items() if me else ():
+                    if field in me.attrs:
+                        guesses.setdefault(name, shapes.Shape()).absorb(me.attrs[field])
+        return guesses
 
     def seeds(self):
         names, theirs = ([p["name"] for p in info.get("params", []) if p["kind"] in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD")]
@@ -599,6 +785,8 @@ class Search:
 
     def mutate(self, call):
         call = dict(call, args=list(call["args"]), kwargs=dict(call["kwargs"]))
+        if self.wants and self.rng.random() < 0.4:
+            return dict(call, world=self.world())
         if self.helpers and self.rng.random() < 0.35:
             prep = list(call.get("prep") or ())
             if prep and self.rng.random() < 0.5:
@@ -632,17 +820,23 @@ class Search:
         call[where][key] = self.make.mutate(call[where][key])
         return call
 
-    @staticmethod
-    def wire(call):
+    def wire(self, call):
         def step(s):
             return {"m": s[0], "a": [values.src(a) for a in s[1]], "k": {k: values.src(v) for k, v in s[2].items()}}
         wire = {"self": values.src(call["self"]) if call["self"] is not None else None,
                 "args": [values.src(a) for a in call["args"]],
                 "kwargs": {k: values.src(v) for k, v in call["kwargs"].items()}}
+        if any("lambda" in text or "Mock(" in text for text in wire["args"]):  # to say which of them was called
+            wire["names"] = [p["name"] for p in self.info.get("params", [])][:len(wire["args"])]
         if call.get("prep"):
             wire["prep"] = [step(s) for s in call["prep"]]
         if call.get("post"):
             wire["post"] = step(call["post"])
+        if call.get("world"):
+            w = call["world"]
+            wire["world"] = {"env": {n: v[1] for n, v in w.get("env", {}).items()}, "argv": [v[1] for v in w.get("argv", ())],
+                             "stdin": w.get("stdin", ("lit", ""))[1]}
+        wire.update({k: call[k] for k in ("other", "twice") if call.get(k)})
         return wire
 
     def text(self, call, kind=""):
@@ -654,15 +848,19 @@ class Search:
                 return "obj.%s(%s)" % (s["m"], ", ".join(s["a"] + ["%s=%s" % kv for kv in s["k"].items()]))
             lines = ["obj = " + w["self"]] + [line(s) for s in w.get("prep", ())]
             lines.append("obj." + name.rsplit(".", 1)[-1] + ("" if self.info["kind"] == "property" else "(%s)" % inside))
-            if kind in ("later", "again"):
-                lines[-1] += "    # then " + line(w["post"]) + (", then the same again" if kind == "again" else "")
-            return "\n".join(lines)
-        if w["self"] is not None:
-            return "%s.%s%s" % (w["self"], name.rsplit(".", 1)[-1],
-                                "" if self.info["kind"] == "property" else "(%s)" % inside)
-        if name.endswith((".__init__", ".__new__", ".__post_init__")):
-            name = name.rsplit(".", 1)[0]
-        return "%s(%s)" % (name, inside)
+            told = ["then " + ", then ".join(([line(w["post"])] if w.get("post") else []) + ["the same again"] * (kind == "again"))] \
+                * (kind in ("later", "again"))
+        else:
+            if w["self"] is not None:
+                lines = ["%s.%s%s" % (w["self"], name.rsplit(".", 1)[-1], "" if self.info["kind"] == "property" else "(%s)" % inside)]
+            else:
+                lines = ["%s(%s)" % (name.rsplit(".", 1)[0] if name.endswith((".__init__", ".__new__", ".__post_init__")) else name, inside)]
+            told = ["twice"] * (kind == "again" or bool(w.get("twice")))
+        world = w.get("world") or {"env": {}, "argv": [], "stdin": ""}
+        told += ["with %s in the environment" % ", ".join("%s=%r" % pair for pair in world["env"].items())] * bool(world["env"])
+        told += ["with %s on the command line" % " ".join(map(shlex.quote, world["argv"]))] * bool(world["argv"])
+        told += ["with %r typed in" % world["stdin"]] * bool(world["stdin"])
+        return "\n".join(lines) + "    # " * bool(told) + ", ".join(told)
 
     # -- learning from a run
     def learn(self, call, results):
@@ -672,6 +870,8 @@ class Search:
                 if (side, branch) not in self.covered:
                     self.covered.add((side, branch))
                     fresh = True
+                if branch % 2 and r["k"] == "exc" and r["x"] not in GARBAGE and r["x"] != "EffectBlocked" and branch // 2 in self.lines[side]:
+                    self.covered.add((side, branch - 1))  # it failed on purpose, and that is an answer
             outcome = (side, r["k"], r.get("x"))
             if outcome not in self.outcomes:
                 self.outcomes.add(outcome)
@@ -693,7 +893,7 @@ class Search:
         if found and found[0] <= 2 and b["k"] == "exc" and self.own_fault(b):
             return found
         if found and found[0] <= 2 and (oddness(found[1], b) == 2 and not self.plausible(call)
-                                        or any(values.has_odd_float(v) for v in self.nodes(call))):
+                                        or not self.knows_nan and any(values.has_odd_float(v) for v in self.nodes(call))):
             return 3, found[1]
         if found == (1, "value") and self.rounding(call, a["v"], b["v"]):
             return 4, "detail"
@@ -750,25 +950,31 @@ class Search:
         names = [p["name"] for p in self.info.get("params", []) if p["kind"] in ("POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD")]
         given = list(zip(names, call["args"])) + list(call["kwargs"].items())
         hinted = {p["name"] for p in self.info.get("params", []) if p["spec"]}  # these values follow the type hint
-        if call["self"] is not None and call["self"][0] == "new":
-            given += [("", v) for v in call["self"][2].values()]
-        return all(name in hinted or shapes.fits(self.shapes.get(name), node) for name, node in given)
+        fields = call["self"][2].items() if call["self"] is not None and call["self"][0] == "new" else ()
+        typed = {p["name"] for p in (self.info.get("self") or {}).get("p", ()) if p["spec"]}
+        return all(name in hinted or shapes.fits(self.shapes.get(name), node) for name, node in given) and all(
+            name in typed or shapes.fits(self.for_init.get(name), node) for name, node in fields)
 
     def run(self):
         start = time.monotonic()
         unit, options = self.unit, self.options
         if unit.reason == changes.ELSEWHERE and "error" in self.info_new:
             return Result(unit, UNTESTED, why="the new version does not have it any more")
+        if unit.reason == changes.NEW_HERE and "error" in self.info:
+            unknown, special = self.stand_ins(unit.old, self.pair.old), unit.name.endswith("__")
+            return Result(unit, UNTESTED if unknown or special else NEW, why="it may replace a method of %s, which is not installed"
+                          % ", ".join(sorted(unknown)) if unknown else "it is new, and Python itself calls it")
         for info in (self.info, self.info_new):
             if "error" in info or not info:
                 return Result(unit, UNTESTED, why=info.get("error", "not found after import"))
         for info, place in ((self.info, unit.old), (self.info_new, unit.new)):
-            if info.get("own") is False and not place.node.decorator_list and (place is unit.old or unit.reason != changes.ELSEWHERE):
+            if info.get("own") is False and not place.node.decorator_list \
+                    and unit.reason != (changes.NEW_HERE if place is unit.old else changes.ELSEWHERE):
                 return Result(unit, UNTESTED, why="the module replaces it with something else after defining it")
             if any(n is not place.node and info.get("line") in range(min([n.lineno] + [d.lineno for d in n.decorator_list]), n.lineno + 1)
-                   for n in place.source.definitions.get(place.qual, ())):
+                   for n in place.source.definitions.get(place.home, ())):
                 return Result(unit, UNTESTED, why="line %d defines it a second time, and that is the one that runs here" % info["line"])
-        best, runs, returned, missing, blocked = {}, 0, 0, collections.Counter(), collections.Counter()
+        best, runs, returned, repeated, missing, blocked = {}, 0, 0, 0, collections.Counter(), collections.Counter()
         errors, lost, inner = collections.Counter(), collections.Counter(), collections.Counter()
         self.queue.extend(self.seeds())
         takes_input = self.info["kind"] != "function" or any(True for _ in self.params())
@@ -781,6 +987,8 @@ class Search:
                     break
                 call = self.queue.popleft() if self.queue else \
                     self.mutate(self.rng.choice(self.corpus)) if self.corpus and self.rng.random() < 0.6 else self.fresh()
+                if self.dice and takes_input:
+                    call = dict(call, other=self.rng.randrange(1, 1000))
                 key = json.dumps(self.wire(call))
                 if key not in self.tried and len(key) < 6000:
                     self.tried.add(key)
@@ -788,10 +996,21 @@ class Search:
             for call, (a, b) in zip(batch, self.pair.run(unit, [self.wire(c) for c in batch]) if batch else ()):
                 runs += 1
                 returned += a["k"] == b["k"] == "ret"
-                inner.update(set(a.get("in", ())) | set(b.get("in", ())))
+                inner.update((set(a.get("in", ())) | set(b.get("in", ()))) & (INNER if self.plausible(call) else {"made"}))
                 self.setup_failures += "setup" in (a["k"], b["k"])
                 lost.update(filter(None, [unanswered(a, b) or self.half_made(a, b)]))
                 self.learn(call, (a, b))
+                if not self.dice and (a.get("dice") or b.get("dice")):
+                    self.dice = True
+                    self.queue.extend(dict(call, other=n) for n in range(1, 40))
+                self.weigh(a)
+                wants = {w for r in (a, b) for w in [*r.get("look", ()), *("env:" + n for n in r.get("q", ()))]} - self.wants
+                if wants:
+                    self.wants |= wants
+                    self.queue.extend(dict(call, world=self.world()) for _ in range(60))
+                if not call.get("twice") and repeated < 20 and any(r.get(k) for r in (a, b) for k in ("files", "g")):  # now it is there already
+                    repeated += 1
+                    self.queue.append(dict(call, twice=True))
                 for r in (a, b):
                     missing.update([r["v"]] if r["k"] == "missing" else [])
                     blocked.update("%s %s" % tuple(e) for e in r.get("f", ())[:1])
@@ -803,7 +1022,7 @@ class Search:
                     size = sum(values.weight(v) for v in self.nodes(call))
                     best.setdefault(found, []).append((oddness(found[1], b), size, runs, call))
             self.make.wild = 0.4 if runs >= 100 and returned < runs * 0.05 else 0.04
-            done = not batch or not takes_input
+            done = not batch or not takes_input and not self.queue
             if any(level <= 2 for level, _ in best):
                 # Look a little longer for a simpler or more natural one.
                 odd = min((k[0] - 1, min(v)[0]) for k, v in best.items() if k[0] <= 2) > (0, 0)
@@ -845,6 +1064,8 @@ class Search:
             elif lost:
                 result.verdict = WEAK
                 result.why = "%s, on %d of %d calls" % (lost.most_common(1)[0][0], sum(lost.values()), runs)
+            elif tried_enough and reached and self.not_reached():
+                result.verdict, result.why = WEAK, self.not_reached()
             elif not tried_enough or not reached:
                 result.verdict = WEAK
                 result.why = "no call was compared" if not runs else \
@@ -854,29 +1075,74 @@ class Search:
                     result.why += "; it wants to %s" % blocked.most_common(1)[0][0]
                 elif errors and not tried_enough:
                     result.why += "; most often %s" % errors.most_common(1)[0][0].replace("\n", " ")
+            elif unit.unseen:
+                result.verdict, result.why = WEAK, unit.unseen
+            elif takes_input and self.monotonous():
+                result.verdict, result.why = WEAK, "every call %s, and that says little" % self.monotonous()
+            elif self.info.get("called") != self.info_new.get("called") and unit.reason not in (changes.ELSEWHERE, changes.NEW_HERE):
+                result.verdict, result.why = WEAK, "its __name__ was %s and is %s, and what depends on that was not tested" % (
+                    self.info.get("called"), self.info_new.get("called"))
             elif inner["silent"] * 2 > returned:
                 result.verdict, result.why = WEAK, "it returns a function that none of our calls could use"
+            elif inner["cut"] * 2 > returned:
+                result.verdict, result.why = WEAK, "it returns more than could be compared, so only the beginning was"
             elif inner["made"] and inside(unit.old) != inside(unit.new):
                 result.verdict, result.why = WEAK, "a function or class that is made inside it changed, and only its name can be told"
-            elif any(e.kind == "environment" for e in result.notes):
-                result.verdict, result.why = WEAK, "it looks for other environment variables, and here none of them is set"
             elif self.unshown:
                 result.verdict, result.why = WEAK, "the results differ, but they look the same when printed"
             elif self.shaky:
                 result.verdict, result.why = WEAK, "it differed, but not every time (order of a set, chance, or earlier calls)"
-            elif any(e.kind == "private" for e in result.notes):
-                result.verdict, result.why = WEAK, "a private field differs, but nothing public showed it"
+            elif any(e.kind in OPEN_DETAILS for e in result.notes):
+                result.verdict, result.why = WEAK, OPEN_DETAILS[next(e.kind for e in result.notes if e.kind in OPEN_DETAILS)]
         result.seconds = time.monotonic() - start
         return result
 
+    def not_reached(self):
+        """The first part that changed and that no call got to, in words."""
+        for side, ready, where, parts in ((1, self.pair.new.ready, "", self.unit.parts[1]),
+                                          (0, self.pair.old.ready, " of the old version", self.unit.parts[0])):
+            for kind, line, column in parts:
+                i = ready["marks"].get("%s:%d:%d" % (kind, line, column))
+                if i is not None:
+                    seen = [(side, i * 2 + n) in self.covered for n in (0, 1)]
+                    if kind == "c" and any(seen) and not all(seen):
+                        return "the condition in line %d%s changed, and it was never %s" % (line, where, "true" if seen[0] else "false")
+                    if not any(seen):
+                        return "line %d%s changed, and no call got there" % (line, where)
+                    if kind == "s" and not seen[0]:
+                        return "line %d%s changed, and it failed on every call" % (line, where)
+        return ""
+
+    def weigh(self, a):
+        """Remember how the old version answered: the same thing every time is thin evidence."""
+        if a["k"] != "ret" and (a["k"] != "exc" or a["x"] in GARBAGE or a["x"] == "EffectBlocked"):
+            return
+        started, first = {k: v[0] for k, v in (a.get("s") or {}).items()} == (a.get("s0") or {}), (a["k"], a.get("l") or a["x"])
+        if any(a.get(k) for k in ("m", "f", "files", "o", "e", "lg", "g", "calls")) or not started or a.get("i") != a.get("i0") or any(
+                t and (t["k"], t["l"]) != first for t in (a.get("then"), a.get("again"))):
+            self.answers.add("did something")
+        if len(self.answers) < 3:
+            self.answers.add(first + (("returned " if a["k"] == "ret" else "raised ") + a["v"][:60],))
+        if len(self.starts) < 2:
+            self.starts.add(json.dumps([a.get("s0"), a.get("i0")]))
+
+    def monotonous(self):
+        """What every call did, in words, if it was always the same and the function looks at its input."""
+        names = {p["name"] for p in self.info.get("params", [])} | {"self", "cls"}
+        looks = any(isinstance(n, ast.Name) and n.id in names for p in (self.unit.old, self.unit.new) for n in ast.walk(p.node))
+        looks = looks and (len(self.starts) > 1 or any(True for _ in self.params()))  # an object that is always the same is no input
+        return next(iter(self.answers))[2] if looks and len(self.answers) == 1 and "did something" not in self.answers else ""
+
     def half_installed(self):
         """What stands above the function and could be imported for only one of the two versions."""
-        needs = []
-        for place, side in ((self.unit.old, self.pair.old), (self.unit.new, self.pair.new)):
-            marks, bases = place.source.top(place.qual)
-            needs.append(set(place.source.reach(place.node.decorator_list + marks + bases, functions=True))
-                         & set(side.ready["stand_ins"]))
-        return sorted(needs[0] ^ needs[1])
+        return sorted(self.stand_ins(self.unit.old, self.pair.old) ^ self.stand_ins(self.unit.new, self.pair.new))
+
+    @staticmethod
+    def stand_ins(place, side):
+        """What the lines above a function need and what is not installed."""
+        marks, bases = place.source.top(place.qual)
+        needs = [d for d in place.node.decorator_list + marks + bases if d is not place.node]
+        return place.source._behind(needs, follow=True) & set(side.ready["stand_ins"])
 
     @staticmethod
     def rank(best):
@@ -900,16 +1166,17 @@ class Search:
 
     @staticmethod
     def nodes(call):
-        steps = list(call.get("prep") or ()) + ([call["post"]] if call.get("post") else [])
+        steps, world = list(call.get("prep") or ()) + ([call["post"]] if call.get("post") else []), call.get("world") or {}
         return list(call["args"]) + list(call["kwargs"].values()) + ([call["self"]] if call["self"] else []) \
-            + [v for _, args, kwargs in steps for v in list(args) + list(kwargs.values())]
+            + [v for _, args, kwargs in steps for v in list(args) + list(kwargs.values())] \
+            + [*world.get("env", {}).values(), *world.get("argv", ()), *filter(None, [world.get("stdin")])]
 
     def coverage(self):
         """Branches of the function itself, in whichever version was covered less."""
         worst = None
-        for side, (ready, qual) in enumerate(((self.pair.old.ready, self.unit.old.qual),
-                                              (self.pair.new.ready, self.unit.new.qual))):
-            ids = [i for q, group in ready["branches"].items() if q == qual or q.startswith(qual + ".") for i in group]
+        for side, (ready, qual) in enumerate(((self.pair.old.ready, self.unit.old.home),
+                                              (self.pair.new.ready, self.unit.new.home))):
+            ids = [i for q, group in ready["branches"].items() if (q + ".").startswith(qual + ".") for i in group]
             hit = sum(1 for i in ids if (side, i) in self.covered)
             if ids and (worst is None or hit * worst[0] < worst[1] * len(ids)):
                 worst = (len(ids), hit)
@@ -920,8 +1187,8 @@ class Search:
         deadline = time.monotonic() + 4
 
         def size(c):
-            return sum(values.weight(v) for v in self.nodes(c)) + 6 * len(c["kwargs"]) \
-                + 40 * len(c.get("prep") or ()) + (20 if c.get("post") else 0)
+            return sum(values.weight(v) for v in self.nodes(c)) + 6 * len(c["kwargs"]) + 40 * len(c.get("prep") or ()) \
+                + (20 if c.get("post") else 0) + (20 if c.get("twice") else 0) + 10 * len((c.get("world") or {}).get("env", ()))
 
         for turn in range(60):
             options = [renumber(call)] if turn < 3 else []
@@ -943,8 +1210,14 @@ class Search:
                                 for s in values.simpler(node)]
                 options += [dict(call, prep=prep[:i] + [(name, args, {k: v for k, v in kwargs.items() if k != gone})]
                                  + prep[i + 1:]) for gone in kwargs]
-            if call.get("post"):
-                options.append(dict(call, post=None))
+            options += [dict(call, **{k: None}) for k in ("post", "twice", "world") if call.get(k)]
+            world = call.get("world") or {}
+            env, argv = world.get("env", {}), world.get("argv", [])
+            options += [dict(call, world=dict(world, env={n: v for n, v in env.items() if n != gone})) for gone in env]
+            options += [dict(call, world=dict(world, env=dict(env, **{n: s}))) for n, v in env.items() for s in values.simpler(v)]
+            options += [dict(call, world=dict(world, argv=argv[:i] + part + argv[i + 1:])) for i, v in enumerate(argv)
+                        for part in [[]] + [[s] for s in values.simpler(v) if not v[1].startswith("-")]]
+            options += [dict(call, world=dict(world, stdin=s)) for s in (values.simpler(world["stdin"]) if "stdin" in world else ())]
             now = size(call)
             options = sorted((o for o in options if size(o) < now), key=size)[:160]
             better = None
@@ -961,39 +1234,50 @@ class Search:
         return call
 
     def confirm(self, call, found):
-        """Repeat it in fresh processes with other hash seeds. Anything that depends on earlier
-        calls, on set order or on chance does not survive this."""
-        def several(seed, times, **how):
-            pair = Pair(self.pair.old.config["root"], self.pair.new.config["root"], [self.unit], self.options, seed)
+        """Repeat it in fresh processes with other hash seeds, and with other rolls of the dice. Anything that depends
+        on earlier calls, on set order or on chance does not survive this."""
+        def several(seed, ways):
+            pair = Pair(self.pair.old.config["root"], self.pair.new.config["root"], (self.unit.old, self.unit.new),
+                        [self.unit], self.options, seed)
             try:
                 if not (pair.old.ready.get("ok") and pair.new.ready.get("ok")):
                     return None
-                return pair.run(self.unit, [dict(self.wire(call), **how)] * times)
+                return pair.run(self.unit, [dict(self.wire(call), **how) for how in ways])
             finally:
                 pair.close()
 
         def once(seed, **how):
-            return (several(seed, 1, **how) or [None])[0]
+            return (several(seed, [how]) or [None])[0]
 
         with concurrent.futures.ThreadPoolExecutor(5) as pool:
-            other, today = pool.submit(once, 0, other=True), pool.submit(once, 0, now=time.time())
-            # A coin can show the same side three times, but not three times the same row of six.
-            times = 1 if found[1] in ("hangs", "crashes") else 6
-            rounds = list(pool.map(lambda seed: several(seed, times), (0, 1, 2)))
-            other, today = other.result(), today.result()
+            # A coin can show the same side three times, but not three times the same row of twelve.
+            times = 1 if found[1] in ("hangs", "crashes") else 12
+            others = pool.submit(several, 0, [{"other": 1001 + n} for n in range(times)])
+            today = pool.submit(once, 0, now=time.time())
+            rounds = list(pool.map(lambda seed: several(seed, [{}] * times), (0, 1, 2)))
+            others, today = others.result(), today.result()
+        def by_the_clock():
+            """At the same time of the day both versions must say the same, if they only look at the clock and it stands still."""
+            still = several(0, [{"other": 2001 + n, "still": True} for n in range(6)]) if kind == "value" else None
+            return bool(still) and all(a.get("dice") == b.get("dice") == "clock" and self.judge(call, a, b) == found for a, b in still)
+
+        kind = found[1]
         if None in rounds or any(self.judge(call, *row[0]) != found for row in rounds) or any(
                 len({tuple(same_every_time(pair[side], found[0]) for pair in row) for row in rounds}) != 1 for side in (0, 1)):
             self.shaky = self.shaky or found[0] <= 2
             return None
         a, b = rounds[0][0]
-        kind = found[1]
-        if found[0] <= 2 and (other is None or compare(a, other[0])):
+        # The same row of calls, once as always and once with other rolls of the dice. What earlier calls left behind is the same.
+        if found[0] <= 2 and (others is None or any(compare(row[0], other[0]) for row, other in zip(rounds[0], others))):
             # The old code does not agree with itself. Judge only the parts of the result that hold still.
-            plain = once(0, other=False) if kind == "value" else None
-            if not plain or not other or any("t" not in r for r in plain + other) \
-                    or steady(plain[0]["t"], other[0]["t"], plain[1]["t"]):
+            plain = several(0, [{"other": call.get("other", 0)}] * times) if kind == "value" else None
+            if (not plain or not others or any("t" not in r for r in (*(r for row in plain for r in row), *(row[0] for row in others)))
+                    or any(steady(row[0]["t"], other[0]["t"], row[1]["t"]) for row, other in zip(plain, others))) and not by_the_clock():
                 self.chance = True
                 return None
+        if found[0] <= 2 and any(compare(*row) and not compare(*other) for row, other in zip(rounds[0], others)):
+            self.chance = True  # the new code answers one thing or another, and sometimes the old one
+            return None
         if found[0] <= 2 and (today is None or compare(*today) is None):
             # They agree once the pretended clock shows the real time: one of them reads a clock
             # that cannot be replaced (the time stamp of a file, a clock inside a C library).
@@ -1009,7 +1293,7 @@ class Search:
             if a["v"] == b["v"] and found[0] <= 2:
                 self.unshown = True  # without an example it is no finding, but it is not "the same" either
                 return None
-        before, after = near(describe(a, b, kind), describe(b, a, kind))
+        before, after = changes.near(describe(a, b, kind), describe(b, a, kind))
         return Example(self.text(call, kind), before, after, kind, found[0],
                        raw={"wire": self.wire(call), "before": a, "after": b,
                             "names": self.pair.new.ready.get("names", {})})
@@ -1053,16 +1337,6 @@ def renumber(call):
     return dict(call, args=[swap(n) for n in call["args"]], kwargs={k: swap(v) for k, v in call["kwargs"].items()})
 
 
-def near(a, b, width=260):
-    """Two long texts, cut down to the place where they start to differ."""
-    if max(len(a), len(b)) <= width:
-        return a, b
-    same = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-    start = max(0, same - 80)
-    head = a.split(" ", 1)[0] + " ... " if start else ""
-    return tuple(head + t[start:start + width] + ("..." if len(t) > start + width else "") for t in (a, b))
-
-
 def substitute(call, have, want):
     """The same call with a value replaced by the one it was compared with."""
     if type(have) is bool or have == want:
@@ -1088,8 +1362,11 @@ def substitute(call, have, want):
             return (tag, body, {k: swap(v) for k, v in node[2].items()})
         return node
 
+    world = call.get("world")
     changed = {"prep": call.get("prep"), "post": call.get("post"), "self": swap(call["self"]) if call["self"] is not None else None,
-               "args": [swap(a) for a in call["args"]], "kwargs": {k: swap(v) for k, v in call["kwargs"].items()}}
+               "args": [swap(a) for a in call["args"]], "kwargs": {k: swap(v) for k, v in call["kwargs"].items()},
+               "world": world and {k: {n: swap(v) for n, v in part.items()} if k == "env" else swap(part) if k == "stdin" else list(map(swap, part))
+                                   for k, part in world.items()}}
     same = all(changed[k] == call.get(k) for k in changed)
     return None if same else changed
 
@@ -1097,30 +1374,45 @@ def substitute(call, have, want):
 # --------------------------------------------------------------------------- everything
 
 
-def check(old_root, new_root, units, options, progress=None):
-    """Test every unit and return one Result each, in the same order."""
-    results = {id(u): Result(u, IDENTICAL) for u in units if u.same_code}
-    groups = collections.OrderedDict()
+def check(old_root, new_root, units, options, progress=None, rests=()):
+    """Test every unit and return one Result each, in the same order. Ask both versions what the names in ``rests`` stand for."""
+    Side.stopped, results = False, {id(u): Result(u, IDENTICAL) for u in units if u.same_code}
+    groups, rest_of = collections.OrderedDict(), {}
+    for rest in rests:
+        groups[rest.old.file, rest.new.file] = ((rest.old, rest.new), [])
+        rest_of[rest.old.file, rest.new.file] = rest
     for u in units:
         if not u.same_code:
-            groups.setdefault((u.old.file, u.new.file), []).append(u)
-    names = {u.name.rsplit(".", 1)[-1] for u in units if not u.same_code}
-    names |= {u.name.rsplit(".", 2)[-2] for u in units if not u.same_code and u.name.endswith(".__init__")}
-    sites = changes.call_sites(new_root, sorted(names))
+            groups.setdefault((u.old.file, u.new.file), ((u.old, u.new), []))[1].append(u)
+    called = {u.name.rsplit(".", 1)[-1] for u in units if not u.same_code}
+    called |= {u.name.rsplit(".", 2)[-2] for u in units if not u.same_code and u.name.endswith(".__init__")}
+    sites = changes.call_sites(new_root, sorted(called))
 
-    def work(group):
-        pair = Pair(old_root, new_root, group, options)
+    def work(key, places, group, names):
+        rest = rest_of.get(key)
+        how = {"names": names, "moved": rest and rest.moved, "left": bool(rest and rest.looks_around), "parts": rest.parts if rest else ((), ())}
+        pair = Pair(old_root, new_root, places, group, options, **how)
         try:
-            for label, side in (("old", pair.old), ("new", pair.new)):
-                if not side.ready.get("ok"):
-                    for u in group:
-                        results[id(u)] = Result(u, UNTESTED, why="the %s version does not import: %s"
-                                                % (label, side.ready["error"]))
-                    return
+            failed = [(label, side.ready["error"]) for label, side in (("old", pair.old), ("new", pair.new)) if not side.ready.get("ok")]
+            if failed:
+                why = "the %s version does not import: %s" % failed[0]
+                results.update({id(u): Result(u, UNTESTED, why=why) for u in group})
+                if rest:
+                    rest.error, rest.broken = why, failed[0][0] == "new"
+                return
+            told = known(pair, Pair(old_root, new_root, places, (), options, 1, other=True, **how)) if names else ({}, {})
+            if rest:
+                rest.values, rest.left = told, (pair.old.ready["left"], pair.new.ready["left"])
+                rest.not_there = [text for text in pair.new.ready["not_there"] if text not in pair.old.ready["not_there"]]
+                rest.said += changes.asleep(rest.parts[1], pair.new.ready["marks"], pair.new.ready["ran"]) \
+                    or changes.asleep(rest.parts[0], pair.old.ready["marks"], pair.old.ready["ran"], " of the old version")
             for u in group:
                 name = u.name.rsplit(".", 1)[-1]
                 name = u.name.rsplit(".", 2)[-2] if name == "__init__" else name
-                suspects = {o.name.rsplit(".", 1)[-1] for o in groups[(u.old.file, u.new.file)] if o.reason == "changed"}
+                suspects = {o.name.rsplit(".", 1)[-1] for o in groups[key][1] if o.reason == "changed"}
+                if u.needs and all(n in told[0] and told[0][n] == told[1].get(n) and told[0][n]["fixed"] for n in u.needs):
+                    results[id(u)] = Result(u, IDENTICAL, why="%s has the same value" % changes.listed(u.needs))
+                    continue
                 try:
                     results[id(u)] = Search(u, pair, sites.get(name, []), options, suspects).run()
                 except Exception as e:  # one strange function must not hide the others
@@ -1131,14 +1423,33 @@ def check(old_root, new_root, units, options, progress=None):
             pair.close()
 
     jobs = options.jobs or max(1, min(6, (os.cpu_count() or 2) // 2))
-    share = max(3, -(-sum(len(g) for g in groups.values()) // jobs))
-    parts = [g[i::-(-len(g) // share)] for g in groups.values() for i in range(-(-len(g) // share))]
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        for future in [pool.submit(work, part) for part in parts]:
+    share = max(3, -(-sum(len(group) for _, group in groups.values()) // jobs))
+    pool = concurrent.futures.ThreadPoolExecutor(jobs)
+    try:
+        work_done = []
+        for key, (places, group) in groups.items():
+            names = sorted(set(rest_of[key].asked if key in rest_of else ()).union(*(u.needs for u in group)))
+            parts = -(-len(group) // share) or 1
+            work_done += [pool.submit(work, key, places, group[i::parts], names) for i in range(parts)]
+        for future in work_done:
             future.result()
-    ordered = [results[id(u)] for u in units]
+    except BaseException:
+        Side.stop_all()
+        raise
+    finally:
+        pool.shutdown(cancel_futures=True)
+    ordered = [results[id(u)] for u in units if results[id(u)].verdict != NEW]
     settle_helpers(ordered, new_root)
     return ordered
+
+
+def known(first, second):
+    """What both versions said about the names, as far as they said the same again with another clock and other chance."""
+    try:
+        return tuple({n: v for n, v in one.ready["values"].items() if v and v == two.ready.get("values", {}).get(n)}
+                     for one, two in ((first.old, second.old), (first.new, second.new)))
+    finally:
+        second.close()
 
 
 def try_tests(old_root, new_root, results, pieces, options):
@@ -1147,10 +1458,9 @@ def try_tests(old_root, new_root, results, pieces, options):
         return set()
     unit = results[pieces[0][0]].unit
     outcome = []
-    for python, root, where in ((options.old_python, old_root, unit.old), (options.new_python, new_root, unit.new)):
-        side = Side(python, root, where, [], options, hashseed="random")
-        side.config["tests"] = ["\n".join(body) for _, _, body in pieces]
-        side.config["roots"] = sorted({p.import_root for r in results for p in (r.unit.old, r.unit.new)})
+    for new, root, where in ((False, old_root, unit.old), (True, new_root, unit.new)):
+        side = Side(options, new, root, where, "random", tests=["\n".join(body) for _, _, body in pieces],
+                    roots=sorted({p.import_root for r in results for p in (r.unit.old, r.unit.new)}))
         try:
             side.start()
             outcome.append(side.wait_ready().get("passed") or [None] * len(pieces))
@@ -1167,7 +1477,7 @@ def settle_helpers(results, root):
     """
     for r in results:
         name = r.unit.name.rsplit(".", 1)[-1]
-        if r.verdict != DIFFERENT or not name.startswith("_") or name.startswith("__"):
+        if r.verdict != DIFFERENT or not name.startswith("_") or name.startswith("__") or r.unit.reason in (changes.ELSEWHERE, changes.NEW_HERE):
             continue
         callers = [o for o in results if o is not r and o.unit.new.file == r.unit.new.file
                    and not o.unit.same_code and changes.uses(o.unit.new.node, {name})]

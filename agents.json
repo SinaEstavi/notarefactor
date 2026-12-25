@@ -5,9 +5,9 @@
   "when": ["after a refactor", "before claiming no behaviour change", "before a dependency or Python upgrade"],
   "skill": "skills/notarefactor/SKILL.md",
   "command": "uvx --from git+https://github.com/SinaEstavi/notarefactor notarefactor --json",
-  "requires": { "python": ">=3.9", "git": true, "network": false, "apiKey": false, "configuration": false },
+  "requires": { "python": ">=3.9", "git": true, "network": "only to install it", "apiKey": false, "configuration": false },
   "outputs": ["text", "json", "markdown", "pytest"],
   "verdicts": ["different", "same", "internal", "identical", "weak", "untested"],
-  "behavior_changed": { "true": "a difference was found", "false": "everything that changed was compared and nothing differed", "null": "something is still open, see other_changes and the verdicts weak and untested" },
-  "exitCodes": { "0": "no difference found in what could be tested", "1": "behaviour changed", "2": "nothing settled, a file that could not be looked at, a removed name that is still imported, or wrong usage" }
+  "behavior_changed": { "true": "a difference was found, in a function or a public value", "false": "everything that changed was compared and nothing differed", "null": "something is still open or was removed or renamed, see other_changes and the verdicts weak and untested" },
+  "exitCodes": { "0": "no difference found in what could be tested", "1": "behaviour changed", "2": "nothing settled, a file that could not be looked at or imported, something missing that is still used, or wrong usage" }
 }

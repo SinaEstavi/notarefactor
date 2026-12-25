@@ -44,7 +44,7 @@ class Engine(Case):
             text = "".join("\n\ndef %s():\n    %s\n" % (name, pair[side]) for name, pair in bodies.items())
             self.write("%d/m.py" % side, HEAD + text)
         roots = [os.path.join(self.dir, side) for side in "01"]
-        units, _ = changes.plan(roots[0], roots[1], [("m.py", "m.py")], everything=True)
+        units, *_ = changes.plan(roots[0], roots[1], [("m.py", "m.py")], everything=True)
         for u in units:
             u.same_code = False
         settings = dict(dict(seconds=3, runs=700, limit=0.5), **options)
@@ -89,12 +89,21 @@ class Engine(Case):
             ("dt.date.today().isoformat()", "strftime('%Y-%m-%d')"),
             ("datetime.now().strftime('%Y-%m-%d %H:%M:%S')", "strftime('%Y-%m-%d %H:%M:%S')"),
             ("time.asctime()", "ctime()"),
-            ("list(time.gmtime())", "list(time.localtime())"),
             ("datetime.now().timestamp()", "time.time()"),
             ("datetime.today().isoformat()", "datetime.fromtimestamp(time.time()).isoformat()"),
             ("datetime.utcnow().isoformat()", "datetime.now(timezone.utc).replace(tzinfo=None).isoformat()"),
             ("time.time_ns() // 10**9", "int(time.time())"),
             ("time.monotonic()", "time.perf_counter()"),
+        ])
+
+    def test_two_kinds_of_time_are_a_difference(self):
+        self.expect("different", [
+            ("list(time.gmtime())", "list(time.localtime())"),
+            ("datetime.now().isoformat()", "datetime.utcnow().isoformat()"),
+            ("datetime.utcnow()", "datetime.now(timezone.utc)"),
+            ("datetime.utcnow().isoformat()", "datetime.now(timezone.utc).isoformat()"),
+            ("datetime.fromtimestamp(86400)", "datetime.fromtimestamp(86400, timezone.utc).replace(tzinfo=None)"),
+            ("time.time()", "time.monotonic()"),
         ])
 
     def test_a_clock_out_of_reach_is_no_difference(self):

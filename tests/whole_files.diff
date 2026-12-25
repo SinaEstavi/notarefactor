@@ -1,0 +1,2041 @@
+# Changes to whole files, each with the answer that is right: silence would be the worst one.
+#   different  "behavior_changed" is true
+#   open       it is true or null, but never false
+#   named      something is said, whatever the answer is
+#   quiet      it is false
+#   not true   it is false or null
+# See test_whole_files.py.
+
+
+# --- Files that come and go
+
+diff open: a new file
+@@@ a.py
+ pass
++++ b.py
++def f(): return 1
+
+diff open: a new file that only prints
+@@@ a.py
+ pass
++++ b.py
++print("hi")
+
+diff open: a file that only printed is gone
+@@@ a.py
+ pass
+--- b.py
+-print("hi")
+
+diff open: an empty __init__.py is gone
+--- p/__init__.py
+@@@ p/a.py
+ X = 1
+
+diff open: a file is empty now
+@@@ a.py
+-def f(): return 1
+@@@ b.py
+ X = 1
+
+diff open: a new hidden file
++++ .local.py
++A = 1
+@@@ m.py
+ def f(): return 1
+
+diff open: a file that registered something is gone
+@@@ a.py
+ HANDLERS = {}
+--- plugins.py
+-from a import HANDLERS
+-HANDLERS['x'] = 1
+
+diff open: a file has another name, and an import still uses the old one
+@@@ app.py
+ import tools
++++ text_tools.py
++def f(x: int): return x
+--- tools.py
+-def f(x: int): return x
+
+diff open: a new file takes the place of Python's own module
+@@@ m.py
+ import random
+ def f(): return random.random() < 2
++++ random.py
++def random(): return 5
+
+diff open: a class moves to another file and changes on the way
+@@@ a.py
+-class Box:
+-    limit = 10
+-    def full(self, n: int): return n >= self.limit
++++ b.py
++class Box:
++    limit = 99
++    def full(self, n: int): return n >= self.limit
+@@@ c.py
+ X = 1
+
+diff open: a file is split, and the imports follow
+@@@ p/__init__.py
+-from .a import f, g
++from .a import f
++from .b import g
+@@@ p/a.py
+ def f(x: int): return x
+-def g(x: int): return x + 1
++++ p/b.py
++def g(x: int): return x + 1
+
+
+# --- Names that other files import
+
+diff open: a function moves, and an import still looks for it here
+@@@ a.py
+-def f(): return 42
++++ b.py
++def f(): return 42
+@@@ c.py
+ from a import f
+
+diff open: a function gets another name, and an import still uses the old one
+@@@ a.py
+-def f(): return 42
++def g(): return 42
+@@@ c.py
+ from a import f
+
+diff quiet: a function moves, and its old place still offers it
+@@@ a.py
+-def f(): return 42
++from b import f
+ 
+ def k(): return 1
++++ b.py
++def f(): return 42
+@@@ c.py
+ from a import f
+
+diff open: an unused import is gone, and another file took it from here
+@@@ app.py
+ from shop.cart import ShopError, total
+@@@ shop/__init__.py
+@@@ shop/cart.py
+-from .errors import ShopError
+-
+ def total(prices): return sum(prices)
+@@@ shop/errors.py
+ class ShopError(Exception): pass
+
+diff open: __init__.py takes the function from another file
+@@@ shop/__init__.py
+-from .v1 import price
++from .v2 import price
+@@@ shop/v1.py
+ def price(x): return x
+@@@ shop/v2.py
+ def price(x): return x * 2
+
+diff open: a name in __all__ is another function now
+@@@ m.py
+-from math import floor as rnd
++from math import ceil as rnd
+ __all__=["rnd"]
+
+diff open: __all__ was None
+@@@ m.py
+-__all__=None
++__all__=["f"]
+ def f(): return 1
+
+diff open: a new __all__ that leaves something out
+@@@ m.py
++__all__ = ['f']
+ def f(): return 1
+ def g(): return 2
+
+diff open: fewer names in __all__, and they come from a star
+@@@ m.py
+ from os.path import *
+-__all__ = ['join', 'split']
++__all__ = ['join']
+
+diff open: __all__ has a name that is not there
+@@@ m.py
+-__all__ = ['f']
++__all__ = ['f', 'g']
+ def f(x: int): return x
+
+diff open: __all__ is worked out
+@@@ m.py
+ BASE = ('f',)
+-__all__ = BASE + ('g',)
++__all__ = BASE - ('g',)
+ def f(x: int): return x
+ def g(x: int): return x
+
+diff open: one more name in __all__ takes the place of Python's own
+@@@ app.py
+ from m import *
+ def g(): return sum([1, 2])
+@@@ m.py
+-__all__ = ['f']
++__all__ = ['f', 'sum']
+ def f(): return 1
+ def sum(x): return 0
+
+diff open: a new function takes the place of Python's own, through a star
+@@@ app.py
+ from m import *
+ def g(): return sum([1, 2])
+@@@ m.py
+ def f(x: int): return x
++def sum(x): return 0
+
+diff open: a star import is gone
+@@@ m.py
+-from store import *
+ def f(): return NAME
+@@@ store.py
+ NAME = 1
+
+diff open: a star import from another file
+@@@ m.py
+-from store import *
++from other import *
+@@@ other.py
+ NAME = 2
+@@@ store.py
+ NAME = 1
+
+diff open: the import of a name that does not exist
+@@@ m.py
+-from math import floor
++from math import floorx
+ def f(x: int): return x
+
+diff open: a function is gone from a file that has the name of a Python module
+@@@ app.py
+ import logging
+ logging.info('x')
+@@@ utils/__init__.py
+@@@ utils/logging.py
+-def info(): return 1
+ def banner(x: int): return x
+
+diff quiet: a harmless change in a file that has the name of a Python module
+@@@ app.py
+ import logging
+ logging.info('x')
+@@@ utils/__init__.py
+@@@ utils/logging.py
+ def info(): return 1
+-def banner(x: int): return x
++def banner(x: int): return 0 + x
+
+
+# --- Imports that do something
+
+diff open: the import of a file that registers something is gone
+@@@ m.py
+-import plugins
+ def f(x: int): return x
+@@@ plugins.py
+ import reg
+ reg.TABLE['a'] = 1
+@@@ reg.py
+ TABLE = {}
+
+diff open: the import of a file with a registered function is gone
+@@@ __init__.py
+@@@ m.py
+-from . import plugins
+ def f(x: int): return x
+@@@ plugins.py
+ from .reg import add
+ @add
+ def g(): return 1
+@@@ reg.py
+ T = []
+ def add(f):
+     T.append(f)
+     return f
+
+diff open: the import of a file that imports such a file is gone
+@@@ a.py
+ import plugins
+@@@ m.py
+-import a
+ def f(x: int): return x
+@@@ plugins.py
+ import reg
+ reg.T.append(1)
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: a new import of a file that registers something
+@@@ m.py
++import plugins
+ def f(x: int): return x
+@@@ plugins.py
+ import reg
+ reg.T.append(1)
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: two such imports in another order
+@@@ m.py
++import two
+ import one
+-import two
+ def f(x: int): return x
+@@@ one.py
+ import reg
+ reg.T.append(1)
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+@@@ two.py
+ import reg
+ reg.T.append(2)
+
+diff named: a new package
+@@@ m.py
++import absent_sdk
+ def f(x: int): return x
+
+diff quiet: an unused import is gone
+@@@ m.py
+-import tools
+ def f(x: int): return x
+@@@ tools.py
+ LIMIT = 1
+ def g(): return 1
+ class A: pass
+
+diff quiet: an unused import of Python's own is gone
+@@@ m.py
+-import os, json
++import json
+ def f(x: int): return json.dumps(x)
+
+
+# --- Values
+
+diff open: a public constant of which a function only looks at the sign
+@@@ m.py
+-PRICE = 1
++PRICE = 2
+ def f(): return PRICE > 0
+
+diff open: a public constant that is made of a private one
+@@@ m.py
+-_BASE = 'http://a'
++_BASE = 'http://b'
+ URL = _BASE + '/x'
+ def f(): return URL[:4]
+
+diff open: the version
+@@@ m.py
+-__version__ = '1.0'
++__version__ = '1.1'
+ def f(): return 1
+
+diff open: a table of messages
+@@@ m.py
+-MESSAGES = {'a': 'one'}
++MESSAGES = {'a': 'two'}
+
+diff open: a number that is too long to print
+@@@ m.py
+-BIG = 10 ** 5000
++BIG = 10 ** 5001
+
+diff open: a public table of functions
+@@@ m.py
+-TABLE = {'a': lambda x: x + 1}
++TABLE = {'a': lambda x: x + 2}
+
+diff different: a table of functions that a function uses
+@@@ m.py
+-TABLE = {'a': lambda x: x + 1}
++TABLE = {'a': lambda x: x + 2}
+ def f(k: int): return TABLE['a'](k)
+
+diff different: a constant that a lambda uses
+@@@ m.py
+-RATE = 2
++RATE = 3
+ KEY = lambda x: x * RATE
+ def f(x: int): return KEY(x)
+
+diff different: a constant that a lambda uses, set below it
+@@@ m.py
+ KEY = lambda x: x * RATE
+-RATE = 2
++RATE = 3
+ def f(x: int): return KEY(x)
+
+diff different: the same name for another constant of another file
+@@@ conf.py
+ LIMIT = 2
+ OTHER = 3
+@@@ m.py
+-from conf import LIMIT
++from conf import OTHER as LIMIT
+ def f(x: int, n=LIMIT): return x * n
+
+diff open: a type alias
+@@@ m.py
+ from typing import List
+-X = List[int]
++X = List[str]
+
+diff open: a type statement
+@@@ m.py
+-type X = int
++type X = str
+ def f(x: int): return x
+
+diff quiet: a type alias in other words (3.10+)
+@@@ m.py
+-from typing import List, Optional
+-X = Optional[List[int]]
++X = list[int] | None
+
+diff different: a docstring that a function returns
+@@@ m.py
+-"""one"""
++"""two"""
+ def f(): return __doc__
+
+diff open: a docstring that a parser gets
+@@@ m.py
+-"""one"""
++"""two"""
+ import argparse
+ parser = argparse.ArgumentParser(description=__doc__)
+
+diff quiet: a docstring that nobody reads
+@@@ m.py
+-"""one"""
++"""two"""
+ def f(): return 1
+
+diff different: the docstring of a function that another one returns
+@@@ m.py
+ def main():
+-    'one'
++    'two'
+ def usage(): return main.__doc__
+
+diff different: the docstring of a class that a function returns
+@@@ m.py
+ class A:
+-    'one'
++    'two'
+ def usage(): return A.__doc__
+
+diff named: the docstring of a function below a decorator from a package
+@@@ m.py
+ from absent import mcp
+ @mcp.tool()
+ def search(q: str):
+-    'one'
++    'two'
+     return q
+
+diff named: the docstring of a class with a base from a package
+@@@ m.py
+ from absent import Model
+ class Answer(Model):
+-    'one'
++    'two'
+     x: int = 0
+
+diff open: the fields of a named tuple
+@@@ m.py
+ from collections import namedtuple
+-P = namedtuple('P', 'x y')
++P = namedtuple('P', 'y x')
+
+diff different: the fields of a named tuple that a function makes
+@@@ m.py
+ from collections import namedtuple
+-P = namedtuple('P', 'x y')
++P = namedtuple('P', 'y x')
+ def f(a: int, b: int): return P(a, b).x
+
+diff open: the members of an enum that is made by a call
+@@@ m.py
+ import enum
+-C = enum.Enum('C', 'A B')
++C = enum.Enum('C', 'B A')
+
+diff open: the fields of a class that is made by a call
+@@@ m.py
+ import dataclasses
+-D = dataclasses.make_dataclass('D', ['x', 'y'])
++D = dataclasses.make_dataclass('D', ['y', 'x'])
+
+diff open: a wrapped function under another name
+@@@ m.py
+ import functools
+ def deco(n):
+     def d(f):
+         @functools.wraps(f)
+         def inner(*a): return f(*a) * n
+         return inner
+     return d
+ def f(x: int): return x
+-g = deco(2)(f)
++g = deco(3)(f)
+
+diff open: an object from a package that is not installed
+@@@ m.py
+ from absent import App
+-app = App(title='a')
++app = App(title='b')
+
+diff open: a dependency in a type alias, from a package that is not installed
+@@@ m.py
+ from typing import Annotated
+ from absent import Depends
+ def admin(): return 1
+ def user(): return 2
+-Current = Annotated[int, Depends(user)]
++Current = Annotated[int, Depends(admin)]
+
+diff open: a dependency in a type alias
+@@@ dep.py
+ import dataclasses
+ @dataclasses.dataclass(frozen=True)
+ class Depends:
+     f: object
+@@@ m.py
+ from typing import Annotated
+ from dep import Depends
+ def admin(): return 1
+ def user(): return 2
+-Current = Annotated[int, Depends(user)]
++Current = Annotated[int, Depends(admin)]
+
+diff quiet: the type hint of a field that nobody reads
+@@@ m.py
+ from dataclasses import dataclass
+ @dataclass
+ class User:
+-    age: int = 0
++    age: 'int' = 0
+
+diff open: the type hint of a field that a package reads
+@@@ m.py
+ from absent import Model
+ class User(Model):
+-    age: int = 0
++    age: str = 0
+
+diff open: the type hint of a field that a base class of the project may read
+@@@ m.py
+ from mod import Model
+ class User(Model):
+-    age: int = 0
++    age: str = 0
+@@@ mod.py
+ class Model: pass
+
+
+# --- What runs when a file is imported
+
+diff different: two assignments in another order
+@@@ m.py
+ A=1
++A=2
+ B=A
+-A=2
+ def f(): return B
+
+diff different: a constant from a function that reads another one, in another order
+@@@ m.py
+ A = 1
+ def make(): return A
++A = 2
+ B = make()
+-A = 2
+ def f(): return B
+
+diff different: a constant from an object that reads another one, in another order
+@@@ m.py
+ RATE = 2
+ class Box:
+     def __init__(self): self.n = RATE
++RATE = 5
+ BOX = Box()
+-RATE = 5
+ def f(): return BOX.n
+
+diff different: a default value that reads another value now
+@@@ m.py
+ N = 1
++N = 2
+ def f(x=N): return x
+-N = 2
+
+diff open: two reads of one iterator in another order
+@@@ m.py
+ import itertools
+ N = itertools.count()
++B = next(N)
+ A = next(N)
+-B = next(N)
+
+diff open: two calls on a list in another order
+@@@ m.py
+ import atexit
+ LOG = []
++LOG.extend([2])
+ LOG.append(1)
+-LOG.extend([2])
+
+diff different: a call that changes a table
+@@@ m.py
+ RATES = {'a': 1}
+-RATES.update(b=2)
++RATES.update(b=3)
+ def f(k: str): return RATES.get(k, 0)
+ def g(): return f('b')
+
+diff open: a name is deleted
+@@@ m.py
+ A = 1
+ B = 2
++del A
+
+diff open: an assertion
+@@@ m.py
+ import sys
+-assert sys.version_info > (3, 0)
++assert sys.version_info > (9, 0)
+
+diff open: a call that sets a global variable is gone
+@@@ m.py
+ N = 1
+ def setup():
+     global N
+     N = 5
+-setup()
+ def f(): return N
+
+diff different: a constant below a condition that changed
+@@@ m.py
+-DEBUG = False
++DEBUG = True
+ if DEBUG:
+     N = 1
+ else:
+     N = 2
+ def f(): return N
+
+diff different: a constant below an import that works now
+@@@ m.py
+ try:
+-    import absent_a
++    import math
+     N = 1
+ except ImportError:
+     N = 2
+ def f(): return N
+
+diff open: an except clause
+@@@ m.py
+ try:
+     import absent_a.b
+     raise ImportError
+-except ImportError:
++except ValueError:
+     pass
+
+diff open: a match statement
+@@@ m.py
+ import sys
+ match sys.platform:
+     case 'win32':
+         SEP = 1
+     case _:
+-        SEP = 2
++        SEP = 3
+
+diff open: a while loop
+@@@ m.py
+ N = 0
+-while N < 3:
++while N < 4:
+     N += 1
+
+diff open: a with statement
+@@@ m.py
+ import contextlib
+-with contextlib.nullcontext(1) as X:
++with contextlib.nullcontext(2) as X:
+     Y = X
+
+diff open: the name that a with statement gives
+@@@ m.py
+ import os
+-with open(os.__file__) as src:
+-    HEAD = src.name
++with open(os.__file__) as src2:
++    HEAD = src2.name
+
+diff different: the name that a condition gives
+@@@ m.py
+ import os
+-if (n := 3) > 2: pass
++if (n := 4) > 2: pass
+ def f(): return n
+
+diff open: the names that a pattern gives
+@@@ m.py
+ match (1, 2):
+-    case (a, b): pass
++    case (b, a): pass
+ def f(): return a
+
+diff open: a loop that prints
+@@@ m.py
+ for name in ('a', 'b'):
+-    print(name)
++    print(name * 2)
+
+diff open: a loop that registers something
+@@@ m.py
+ from reg import add
+ for name in ('a', 'b'):
+-    add(name)
++    add(name * 2)
+@@@ reg.py
+ T = []
+ def add(x): T.append(x)
+
+diff open: the search path
+@@@ m.py
+ import sys
+-sys.path.insert(0, 'a')
++sys.path.insert(0, 'b')
+ def f(x: int): return x
+
+diff open: a filter for warnings
+@@@ m.py
+ import warnings
+-warnings.simplefilter('error')
++warnings.simplefilter('ignore')
+ def f(x: int): return x
+
+diff open: the name of a logger
+@@@ m.py
+ import logging
+-log = logging.getLogger('a')
++log = logging.getLogger('b')
+ def f(x: int): return x
+
+diff open: the name of a logger that is only used to write
+@@@ m.py
+ import logging
+-_log = logging.getLogger('a')
++_log = logging.getLogger('b')
+ def f(x: int):
+     _log.info('x')
+     return x
+
+diff open: a function below "else:" lost its helper
+@@@ m.py
+ if len('') > 1:
+     def f(x): return x
+ else:
+-    def _g(x): return x
+     def f(x): return _g(x)
+
+diff open: the call below if __name__ == "__main__"
+@@@ m.py
+ def main(x=0): return x
+ if __name__ == '__main__':
+-    main()
++    main(1)
+
+diff open: a function below if __name__ == "__main__"
+@@@ m.py
+ def main(x=0): return x
+ if __name__ == '__main__':
+-    def run(x): return x
++    def run(x): return x + 1
+     run(1)
+
+
+# --- Calls that register something
+
+diff different: a call into the file itself
+@@@ m.py
+ T = []
+ def add(x): T.append(x)
+-add('a')
++add('b')
+ def first(): return T[0]
+
+diff different: a call into the file itself that gives a value
+@@@ m.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ A = add('a')
+-B = add('c')
++B = add('d')
+ def second(): return T[1]
+
+diff different: a call that counts in a global variable
+@@@ m.py
+ N = 0
+ def count(x):
+     global N
+     N += x
+     return 5
+-A = count(1)
++A = count(2)
+ def total(): return N
+
+diff open: a call into another file whose answer is thrown away
+@@@ m.py
+ from reg import add
+ _ = add('a')
+-X = add('b')
++X = add('c')
+@@@ reg.py
+ T = []
+ def add(x): T.append(x)
+
+diff open: a call into another file that gives its function back
+@@@ m.py
+ from reg import add
+ def _f(): return 1
+-on_click = add('a', _f)
++on_click = add('b', _f)
+@@@ reg.py
+ T = []
+ def add(x, f):
+     T.append(x)
+     return f
+
+diff open: a new private name for the answer of such a call
+@@@ m.py
+ from reg import add
+ X = 1
++_a = add('a')
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: the private name for the answer of such a call is gone
+@@@ m.py
+ from reg import add
+ X = 1
+-_a = add('a')
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: a new private name for the answer of a call into Python
+@@@ m.py
+ import atexit
++_a = atexit.register(print)
+ def f(x: int): return x
+
+diff open: two such calls in another order
+@@@ m.py
+ from reg import add
++B = add('b')
+ A = add('a')
+-B = add('b')
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: two such calls in another order, one without a name
+@@@ m.py
+ from reg import add
++add('b')
+ A = add('a')
+-add('b')
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff named: two calls into a package in another order
+@@@ m.py
+ from absent import add
++B = add('b')
+ A = add('a')
+-B = add('b')
+
+diff open: a call into another file that always gives 5
+@@@ m.py
+ from reg import five
+-A = five('a')
++A = five('b')
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: a call into another file in a condition
+@@@ m.py
+ from reg import five
+-if five('a'):
++if five('b'):
+     A = 1
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: a new route
+@@@ m.py
+ from absent import app
++@app.get('/b')
++def b(): return 2
+ @app.get('/a')
+ def a(): return 1
+
+diff open: two routes in another order
+@@@ m.py
+ from absent import FastAPI
+ app = FastAPI()
++@app.get('/users/{x}')
++def user(x): return 2
+ @app.get('/users/me')
+ def me(): return 1
+-@app.get('/users/{x}')
+-def user(x): return 2
+
+diff open: two routes in another order, the app is from another file
+@@@ m.py
+ from web import app
++@app.get('/b')
++def b(): return 2
+ @app.get('/a')
+ def a(): return 1
+-@app.get('/b')
+-def b(): return 2
+@@@ web.py
+ from absent import FastAPI
+ app = FastAPI()
+
+diff named: two functions below a decorator from a package in another order
+@@@ m.py
+ from absent import task
+ @task
++def b(): return 2
++@task
+ def a(): return 1
+-@task
+-def b(): return 2
+
+diff open: two functions below a decorator from another file in another order
+@@@ m.py
+ from reg import add
+ @add
++def b(): return 2
++@add
+ def a(): return 1
+-@add
+-def b(): return 2
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff open: the same through a decorator of this file
+@@@ m.py
+ import reg
+ def keep(f): return reg.add(f)
+ @keep
++def b(): return 2
++@keep
+ def a(): return 1
+-@keep
+-def b(): return 2
+@@@ reg.py
+ T = []
+ def add(x):
+     T.append(x)
+     return x
+ def five(x):
+     T.append(x)
+     return 5
+
+diff different: two functions below a decorator of this file in another order
+@@@ m.py
+ T = []
+ def keep(f):
+     T.append(f.__name__)
+     return f
+ @keep
++def b(): return 2
++@keep
+ def a(): return 1
+-@keep
+-def b(): return 2
+ def first(): return T[0]
+
+diff different: one more function below a decorator of this file
+@@@ m.py
+ T = []
+ def keep(f):
+     T.append(f.__name__)
+     return f
+ @keep
+ def a(): return 1
++@keep
++def _b(): return 2
+ def count(): return len(T)
+
+diff open: a new private function that runs at exit
+@@@ m.py
+ import atexit
++@atexit.register
++def _bye(): return 1
+ def f(x: int): return x
+
+diff different: a variant of a singledispatch function is gone
+@@@ m.py
+ from functools import singledispatch
+ @singledispatch
+ def f(x): return 0
+-@f.register
+-def _(x: int): return 1
+
+diff different: a new variant of a singledispatch function
+@@@ m.py
+ from functools import singledispatch
+ @singledispatch
+ def f(x): return 0
++@f.register
++def _(x: int): return 1
+
+diff different: a variant with a name of its own is no longer registered
+@@@ m.py
+ from functools import singledispatch
+ @singledispatch
+ def f(x): return 0
+-@f.register(int)
+ def one(x): return 1
+
+
+# --- Classes
+
+diff different: a new required field
+@@@ m.py
+ from dataclasses import dataclass
+ @dataclass
+ class User:
+     name: str
++    age: int
+ def register(): return User('Jane')
+
+diff open: a new required field that nothing here uses
+@@@ m.py
+ from dataclasses import dataclass
+ @dataclass
+ class User:
+     name: str
++    age: int
+
+diff open: a new field of a NamedTuple
+@@@ m.py
+ from typing import NamedTuple
+ class P(NamedTuple):
+     x: int
++    y: int = 0
+ def f(x: int): return P(x)
+
+diff open: a new field between two others
+@@@ m.py
+ from dataclasses import dataclass
+ @dataclass
+ class Line:
+     name: str
++    count: int = 1
+     price: int = 0
+
+diff open: a new member before enum.auto()
+@@@ m.py
+ import enum
+ class C(enum.Enum):
++    Z = enum.auto()
+     A = enum.auto()
+     B = enum.auto()
+
+diff open: the value of an enum
+@@@ m.py
+ import enum
+ class Color(enum.Enum):
+     RED = 1
+-    BLUE = 2
++    BLUE = 3
+ def f(x: int): return x
+
+diff open: the order of an enum
+@@@ m.py
+ import enum
+ class Color(enum.Enum):
++    BLUE = 2
+     RED = 1
+-    BLUE = 2
+ def f(): return [c.name for c in Color]
+
+diff different: a new method in place of an inherited one
+@@@ m.py
+ class A:
+     def f(self): return 1
+-class B(A): pass
++class B(A):
++    def f(self): return 2
+
+diff different: a new method in place of one from Python
+@@@ m.py
+-class B(dict): pass
++class B(dict):
++    def get(self, key, default=None): return 2
+
+diff open: a new method in place of one from the standard library
+@@@ m.py
+ import json
+ class E(json.JSONEncoder):
++    def default(self, o): return 'x'
+     def size(self): return 1
+
+diff open: a new method in place of one from a package
+@@@ m.py
+ from absent import Model
+ class E(Model):
++    def save(self, o): return 'x'
+     def size(self): return 1
+
+diff different: a new private method in place of an inherited one
+@@@ m.py
+ class A:
+     def _h(self): return 1
+     def f(self, x: int): return self._h() * x
+-class B(A): pass
++class B(A):
++    def _h(self): return 2
+
+diff different: a new method in place of one that an inherited method calls
+@@@ m.py
+ class Base:
+     def step(self): return 1
+     def run(self): return self.step() + 1
+-class Child(Base): pass
++class Child(Base):
++    def step(self): return 5
+
+diff open: a new private method that a base class from a package may call
+@@@ m.py
+ from absent import Base
+ class C(Base):
++    def _run(self): return 2
+     def go(self): return 1
+
+diff different: a new private method that a base class from another file calls
+@@@ base.py
+ class Base:
+     def _run(self): return 1
+     def go(self): return self._run()
+@@@ m.py
+ from base import Base
+ class C(Base):
+-    pass
++    def _run(self): return 2
+
+diff open: a private method that is only found by its name
+@@@ m.py
+ class A:
+     def run(self, cmd: str): return getattr(self, '_do_' + cmd)()
+-    def _do_quit(self): return 1
+     def _do_go(self): return 2
+
+diff open: a private function that is only found by its name
+@@@ m.py
+ def run(cmd): return globals()['_do_' + cmd]()
+-def _do_quit(): return 1
+
+diff open: a new attribute in place of an inherited one
+@@@ m.py
+ class A:
+     rate = 1
+     def f(self, x: int): return self.rate * x
+-class B(A): pass
++class B(A):
++    rate = 2
+
+diff open: the attribute of a subclass
+@@@ m.py
+ class A:
+     _rate = 1
+     def f(self, x: int): return self._rate * x
+ class B(A):
+-    _rate = 3
++    _rate = 4
+
+diff different: the attribute of a subclass that an inherited method uses
+@@@ m.py
+ class Animal:
+     legs = 4
+     def describe(self): return '%d legs' % self.legs
+ class Bird(Animal):
+-    legs = 2
++    legs = 3
+
+diff different: the attribute of a class that something else than its methods uses
+@@@ m.py
+ class Settings:
+-    timeout = 10
++    timeout = 30
+ def fetch(url, conf): return (url, conf.timeout)
+
+diff different: an inherited method no longer reads an attribute that a subclass has its own of
+@@@ m.py
+ class Animal:
+     legs = 4
+-    def describe(self): return '%d legs' % self.legs
++    def describe(self): return '4 legs'
+ class Bird(Animal):
+     legs = 2
+
+diff quiet: an inherited method reads that attribute in another way
+@@@ m.py
+ class Animal:
+     legs = 4
+-    def describe(self): return '%d legs' % self.legs
++    def describe(self): return str(self.legs) + ' legs'
+ class Bird(Animal):
+     legs = 2
+
+diff open: a setter is gone
+@@@ m.py
+ class A:
+     def __init__(self): self._n = 1
+     @property
+     def n(self): return self._n
+-    @n.setter
+-    def n(self, v): self._n = v
+
+diff open: a new setter
+@@@ m.py
+ class A:
+     def __init__(self): self._n = 1
+     @property
+     def n(self): return self._n
++    @n.setter
++    def n(self, v): self._n = v + 1
+
+diff open: the helper of a setter
+@@@ m.py
+-def _g(x): return x
++def _g(x): return x + 1
+ class A:
+     @property
+     def n(self): return self._n
+     @n.setter
+     def n(self, v): self._n = _g(v)
+
+diff open: a condition in the body of a class
+@@@ m.py
+ class A:
+     x = 1
+-    if x > 0:
++    if x > 1:
+         y = 2
+     else:
+         y = 3
+
+diff open: a loop in the body of a class
+@@@ m.py
+ class A:
+     x = []
+-    for i in range(3):
++    for i in range(4):
+         x.append(i)
+
+diff open: an addition in the body of a class
+@@@ m.py
+ class A:
+     x = 1
+-    x += 1
++    x += 2
+
+diff open: a class in a class
+@@@ m.py
+ class A:
+     class Meta:
+-        ordering = 1
++        ordering = 2
+     def f(self): return 1
+
+diff open: an attribute that is worked out by a function
+@@@ m.py
+-def _load(): return 2
++def _load(): return 3
+ class C:
+     size = _load()
+
+diff open: __slots__
+@@@ m.py
+ class A:
+-    __slots__ = ('x',)
++    __slots__ = ('x', 'y')
+     def __init__(self, x: int): self.x = x
+
+diff open: a metaclass
+@@@ m.py
+ class M(type):
+     def __call__(cls, *a): return 5
+-class A:
++class A(metaclass=M):
+     def __init__(self): self.x = 1
+
+diff open: a base class from Python
+@@@ m.py
+-class A(dict): pass
++class A(list): pass
+
+diff open: a base class from the file
+@@@ m.py
+ class E(Exception): pass
+-class N(E): pass
++class N(Exception): pass
+ def f(x: int): return x
+
+diff not true: a generic class in the new way
+@@@ m.py
+-from typing import Generic, TypeVar
+-T = TypeVar('T')
+-class A(Generic[T]):
++class A[T]:
+     def f(self, x: int): return x
+
+diff open: @dataclass(eq=False)
+@@@ m.py
+ from dataclasses import dataclass
+-@dataclass
++@dataclass(eq=False)
+ class Point:
+     x: int
+     def double(self): return self.x * 2
+
+diff open: @dataclass(frozen=True)
+@@@ m.py
+ from dataclasses import dataclass
+-@dataclass
++@dataclass(frozen=True)
+ class Point:
+     x: int
+     def double(self): return self.x * 2
+
+diff open: @dataclass(order=True)
+@@@ m.py
+ from dataclasses import dataclass
+-@dataclass
++@dataclass(order=True)
+ class Point:
+     x: int
+     def double(self): return self.x * 2
+
+diff open: @dataclass is gone
+@@@ m.py
+ from dataclasses import dataclass
+-@dataclass
+ class Point:
+     x: int
+     def double(self): return self.x * 2
+
+diff open: @total_ordering is gone
+@@@ m.py
+ import functools
+-@functools.total_ordering
+ class P:
+     def __init__(self, x: int): self.x = x
+     def __eq__(self, o): return self.x == o.x
+     def __lt__(self, o): return self.x < o.x
+
+diff open: two classes in another order, and the base in another file counts them
+@@@ base.py
+ T = []
+ class Base:
+     def __init_subclass__(cls): T.append(cls.__name__)
+@@@ m.py
+ from base import Base
++class B(Base): pass
+ class A(Base): pass
+-class B(Base): pass
+
+diff different: two classes in another order, and the base counts them
+@@@ m.py
+ T = []
+ class Base:
+     def __init_subclass__(cls): T.append(cls.__name__)
++class B(Base): pass
+ class A(Base): pass
+-class B(Base): pass
+ def first(): return T[0]
+
+diff different: two classes in another order, and the metaclass counts them
+@@@ m.py
+ T = []
+ class Meta(type):
+     def __init__(cls, *a): T.append(cls.__name__)
++class B(metaclass=Meta): pass
+ class A(metaclass=Meta): pass
+-class B(metaclass=Meta): pass
+ def first(): return T[0]
+
+diff open: a class in place of a function
+@@@ m.py
+-def f(x: int): return x
++class f:
++    def __init__(self, x): self.x = x
+
+
+# --- What a function changes apart from its answer
+
+diff different: a list of the file, under another name
+@@@ m.py
+ SEEN=[]
+ def f():
+     s=SEEN
+-    s.append(1)
++    s.append(2)
+
+diff different: a list of the file, through a helper
+@@@ m.py
+ SEEN=[]
+ def add(x): SEEN.append(x)
+ def f(x: int):
+-    add(1)
++    add(2)
+     return x
+
+diff different: a table of the file that is passed on
+@@@ m.py
+ SEEN={}
+ def put(d, k): d[k] = 1
+ def f(x: int):
+-    put(SEEN, x)
++    put(SEEN, x + 1)
+     return x
+
+diff different: an object of the file
+@@@ m.py
+ class Counter:
+     def __init__(self): self.n = 0
+ C = Counter()
+ def f(x: int):
+-    C.n += 1
++    C.n += 2
+     return x
+
+diff different: a list that belongs to a class
+@@@ m.py
+ class A:
+     items = []
+-    def add(self, x: int): self.items.append(x)
++    def add(self, x: int): self.items.append(x + 1)
+
+diff different: an attribute of its class
+@@@ m.py
+ class A:
+     n = 0
+     def f(self):
+-        type(self).n += 1
++        type(self).n += 2
+         return 1
+
+diff different: a global variable
+@@@ m.py
+ STATE = None
+ def f(x: int):
+     global STATE
+-    STATE = x
++    STATE = x + 1
+     return x
+
+diff different: a global variable through globals()
+@@@ m.py
+ N = 1
+ def f(x: int):
+-    globals()['N'] = x
++    globals()['N'] = x + 1
+     return x
+
+diff different: an attribute of itself
+@@@ m.py
+ def f(x: int):
+-    f.calls = getattr(f, 'calls', 0) + 1
++    f.calls = getattr(f, 'calls', 0) + 2
+     return x
+
+diff different: a list of another file
+@@@ m.py
+ import store
+ def f(x: int):
+-    store.SEEN.append(x)
++    store.SEEN.append(x + 1)
+     return x
+@@@ store.py
+ SEEN = []
+
+diff different: a list of another file, imported by name
+@@@ m.py
+ from store import SEEN
+ def f(x: int):
+-    SEEN.append(x)
++    SEEN.append(x + 1)
+     return x
+@@@ store.py
+ SEEN = []
+
+diff different: a list of another file, through a function there
+@@@ m.py
+ import store
+ def f(x: int):
+-    store.put(x)
++    store.put(x + 1)
+     return x
+@@@ store.py
+ SEEN = []
+ def put(x): SEEN.append(x)
+
+diff different: a variable of another file
+@@@ config.py
+ DEBUG = None
+@@@ m.py
+ import config
+ def enable(user: str):
+-    config.DEBUG = True
++    config.DEBUG = False
+     return user
+
+diff different: the environment
+@@@ m.py
+ import os
+ def f(x: str):
+-    os.environ['MODE'] = 'a'
++    os.environ['MODE'] = 'b'
+     return x
+
+diff different: the environment, from an argument
+@@@ m.py
+ import os
+ def setup(name: str):
+-    os.environ['APP_REGION'] = name.replace(chr(0), '')
++    os.environ['APP_REGION'] = name.replace(chr(0), '') + '-1'
+
+diff different: the working folder
+@@@ m.py
+ import os
+ def setup():
+     os.makedirs('a', exist_ok=True); os.makedirs('b', exist_ok=True)
+-    os.chdir('a')
++    os.chdir('b')
+
+diff different: the level of all loggers
+@@@ m.py
+ import logging
+ def setup():
+-    logging.basicConfig(level=logging.INFO)
++    logging.basicConfig(level=logging.ERROR)
+
+diff different: a context variable
+@@@ m.py
+ import contextvars
+ USER = contextvars.ContextVar('user')
+-def f(x: int): USER.set(x)
++def f(x: int): USER.set(x + 1)
+
+diff different: the seed of chance
+@@@ m.py
+ import random
+-def setup(n: int): random.seed(n)
++def setup(n: int): random.seed(0)
+
+diff different: the search path
+@@@ m.py
+ import sys
+-def setup(p: str): sys.path.insert(0, p)
++def setup(p: str): sys.path.append(p)
+
+diff different: the precision of decimal numbers
+@@@ m.py
+ import decimal
+-def setup(): decimal.getcontext().prec = 10
++def setup(): decimal.getcontext().prec = 12
+
+diff quiet: a cache in a new attribute
+@@@ m.py
+ class A:
+-    def f(self, x: int): return x * 2
++    def f(self, x: int):
++        if not hasattr(A, '_memo'): A._memo = {}
++        return A._memo.setdefault(x, x * 2)
+
+diff quiet: a cache in a new variable
+@@@ m.py
+-def f(x: int): return x * 2
++_MEMO = {}
++def f(x: int): return _MEMO.setdefault(x, x * 2)
+
+
+# --- What a function answers
+
+diff different: a new function that takes the place of sum()
+@@@ m.py
+ def f():
++    "doc"
+     return sum([1,2])
++
++def sum(x): return 0
+
+diff different: the number of an error
+@@@ m.py
+ def f(x: int):
+-    if x<0: raise OSError(5,"fail")
++    if x<0: raise OSError(22,"fail")
+     return x
+
+diff different: the code of an error, as a word
+@@@ m.py
+ class Bad(Exception): pass
+ def f(x: int):
+-    if x < 0: raise Bad("not_found")
++    if x < 0: raise Bad("no_access")
+     return x
+
+diff not true: the wording of an error
+@@@ m.py
+ class Bad(Exception): pass
+-def f(): raise Bad("invalid")
++def f(): raise Bad("malformed")
+ def g(x: int): return x + 1
+
+diff quiet: the wording of an error of one word
+@@@ m.py
+ class Bad(Exception): pass
+ def f(x: int):
+-    if x > 5: raise Bad('toolarge')
++    if x > 5: raise Bad('too-large')
+     return x
+
+diff open: chance where there was none
+@@@ m.py
+ import random
+-def f(): return 0
++def f(): return random.choice([0,1])
+
+diff open: a smaller range of chance
+@@@ m.py
+ import random
+-def f(): return random.randint(0, 9)
++def f(): return random.randint(0, 8)
+
+diff different: a field beside one that is chance
+@@@ m.py
+ import random
+-def f(x: int): return {'id': random.random(), 'x': x}
++def f(x: int): return {'id': random.random(), 'x': x + 1}
+
+diff open: an item far behind the first ones
+@@@ m.py
+ def f(n: int):
+     for i in range(300):
+-        yield i
++        yield i if i < 250 else -1
+
+diff open: a cache on a function that reads the clock
+@@@ m.py
+ import time, functools
++@functools.lru_cache
+ def f(x: int): return time.time()
+
+diff quiet: a cache on a function that always gives the same
+@@@ m.py
+ import functools
++@functools.lru_cache
+ def f(x: int): return x * 2
+
+diff open: the hour of the day
+@@@ m.py
+ import datetime
+-def greeting(): return 'morning' if datetime.datetime.now().hour < 12 else 'evening'
++def greeting(): return 'morning' if datetime.datetime.now().hour < 17 else 'evening'
+
+diff open: the day of the week
+@@@ m.py
+ import datetime
+-def open_today(): return datetime.date.today().weekday() < 5
++def open_today(): return datetime.date.today().weekday() < 6
+
+diff quiet: the hour of the day in other words
+@@@ m.py
+ import datetime
+-def greeting(): return 'morning' if datetime.datetime.now().hour < 12 else 'evening'
++def greeting(): return 'morning' if datetime.datetime.now().hour <= 11 else 'evening'
+
+diff quiet: the type of today's date
+@@@ m.py
+ from datetime import date
+-def f(): return type(date.today()) is date
++def f(): return isinstance(date.today(), date)
+
+diff quiet: the type of the date of now
+@@@ m.py
+ from datetime import date, datetime
+-def f(): return type(datetime.now().date()) is date
++def f(): return isinstance(datetime.now().date(), date)
+
+diff different: another module below the same package
+@@@ m.py
+-import xml.dom
++import xml.sax
+ def f(): return xml.dom.Node.ELEMENT_NODE
+
+diff quiet: the module of a package by its full name
+@@@ m.py
+-import os
++import os.path
+ def f(x: str): return os.path.basename(x)
+
+diff different: an import inside
+@@@ m.py
+ def f():
+     import xml.dom
+-    return xml.dom.Node.ELEMENT_NODE
++    return xml.dom.Node.TEXT_NODE
+
+diff different: another global variable, and a local one of that name further in
+@@@ m.py
+ LOW = 1
+ HIGH = 2
+ def f():
+     def g():
+-        LOW = 5
+-        return LOW
+-    return g() + LOW
++        HIGH = 5
++        return HIGH
++    return g() + HIGH
+
+diff different: another global variable, and a local one of that name in a list
+@@@ m.py
+ LOW = 1
+ HIGH = 2
+-def f(): return [LOW for LOW in (3, 4)] + [LOW]
++def f(): return [HIGH for HIGH in (3, 4)] + [HIGH]
+
+diff different: a constant, and a local variable of that name in a list
+@@@ m.py
+-_N = 1
++_N = 2
+ def f(): return [_N for _N in (3, 4)] + [_N]
+
+diff open: the field of a class inside
+@@@ m.py
+ def f():
+     class A:
+-        x = 1
++        y = 1
+     return A
+
+diff different: the field of a class inside that is read
+@@@ m.py
+ def f():
+     class A:
+-        x = 1
++        y = 1
+     return vars(A).get('x')
+
+diff different: a local variable that is called like one of ours
+@@@ m.py
+ local0 = 7
+ def f():
+-    a = 1
++    local0 = 1
+     return local0
+
+diff open: a new __getattr__ for the module
+@@@ m.py
+ A = 1
++def __getattr__(name): return 5
+
+diff open: a second function of the same name
+@@@ m.py
+ def f(x: int): return x + 1
++def f(x: int): return x + 1 if x < 9 else 0
+
+
+# --- Nothing that anybody could notice
+
+diff quiet: constants in other words
+@@@ m.py
+-A = 2
+-NAMES = ('a', 'b')
++A = 1 + 1
++NAMES = tuple('ab')
+ def f(x: int): return x * A + len(NAMES)
+
+diff quiet: a constant in other words that nothing uses
+@@@ m.py
+-A = 2
++A = 1 + 1
+ def f(x: int): return x
+
+diff quiet: a table made by a call
+@@@ m.py
+ import math
+-T = {'a': math.floor, 'b': math.ceil}
++T = dict(a=math.floor, b=math.ceil)
+ def f(k: str, x: float): return T[k](x) if k in T else x
+
+diff quiet: a flag of a pattern in words
+@@@ m.py
+ import re
+-P = re.compile('a+', re.I)
++P = re.compile('a+', re.IGNORECASE)
+ def f(x: str): return bool(P.match(x))
+
+diff quiet: a constant from a function that got another name
+@@@ m.py
+-from u import slug
+-NAME = slug('a b')
++from u import make_slug
++NAME = make_slug('a b')
+@@@ u.py
+ def slug(x): return x.replace(' ', '-')
+ make_slug = slug
+
+diff quiet: a constant from the environment through a function that got another name
+@@@ m.py
+-from u import env
+-DEBUG = env('DEBUG', 5)
++from u import read
++DEBUG = read('DEBUG', 5)
+@@@ u.py
+ import os
+ def env(name, usual): return os.environ.get(name, usual)
+ read = env
+
+diff quiet: functions in another order
+@@@ m.py
+ A = 1
++def g(x: int): return f(x)
+ def f(x: int): return x + A
+-def g(x: int): return f(x)
+
+diff quiet: constants in another order
+@@@ m.py
++B = 2
+ A = 1
+-B = 2
+ C = A + B
+ def f(): return C
+
+diff quiet: a logger and a pattern in another order
+@@@ m.py
+ import logging, re
++P = re.compile('a')
+ LOG = logging.getLogger('a')
+-P = re.compile('a')
+ def f(x: int): return x * 3
+
+diff quiet: classes in another order
+@@@ m.py
++class B(ValueError): pass
+ class A: pass
+-class B(ValueError): pass
+
+diff quiet: classes with a base from a package in another order
+@@@ m.py
+ from absent import Model
++class B(Model): pass
+ class A(Model): pass
+-class B(Model): pass
+
+diff quiet: functions below a decorator from a package in another order
+@@@ m.py
+ from absent import retry
+ @retry
++def b(): return 2
++@retry
+ def a(): return 1
+-@retry
+-def b(): return 2
+
+diff quiet: imports in another order, and one less
+@@@ m.py
++import os
+ import sys
+-import os
+-from typing import Dict, List
+-def f(x: int): return x + 1
++from typing import List
++def f(x: int): return 1 + x
+
+diff quiet: typing.Iterable from collections.abc
+@@@ m.py
+-from typing import Iterable
++from collections.abc import Iterable
+ import dataclasses
+ @dataclasses.dataclass
+ class A:
+     x: Iterable
+ def f(xs: Iterable): return list(xs)
+
+diff quiet: an import that only type checkers see
+@@@ m.py
+ from typing import TYPE_CHECKING
+ if TYPE_CHECKING:
+     from a import B
+-def f(x: 'B'): return 1
++    from c import D
++def f(x: 'B'): return 2 - 1
+
+diff quiet: a helper is written into the only function that called it
+@@@ m.py
+-def _half(x): return x / 2
+-def f(x: int): return _half(x) + 1
++def f(x: int): return x / 2 + 1
+
+diff quiet: a new helper
+@@@ m.py
+-def f(x: int): return (x + 1) * 2
++def _add(x): return x + 1
++def f(x: int): return _add(x) * 2
+
+diff quiet: a new helper in a class with a base from Python
+@@@ m.py
+ class E(KeyError):
+-    def f(self, x: int): return (x + 1) * 2
++    def _add(self, x): return x + 1
++    def f(self, x: int): return self._add(x) * 2
+
+diff quiet: a new constant
+@@@ m.py
+-def f(x: int): return x > 10
++_LIMIT = 10
++def f(x: int): return x > _LIMIT
+
+diff quiet: a new private constant that nothing uses
+@@@ m.py
++_N = 5
+ def f(x: int): return x * 3
+
+diff quiet: a new logger and a new pattern that nothing uses
+@@@ m.py
+ import logging, re
++_LOG = logging.getLogger(__name__)
++_P = re.compile('a')
+ def f(x: int): return x * 3
+
+diff quiet: other names for local variables
+@@@ m.py
+ def f(xs: list):
+-    total = 0
+-    for x in xs:
+-        total += len([y for y in range(3)])
+-    return total
++    n = 0
++    for item in xs:
++        n += len([z for z in range(3)])
++    return n
+
+diff quiet: the same class twice
+@@@ m.py
++class A:
++    x = 1
+ class A:
+     x = 1
+ def f(): return A.x
+
+diff quiet: a pass
+@@@ m.py
+ class A:
+     x = 1
+-    pass
+ def f(): return A.x
+
+diff quiet: docstrings, comments and hints
+@@@ m.py
+-'''a'''
+-A = 1
+-def f(x): return x + A
++'''b'''
++A: int = 1  # one
++def f(x: int) -> int:
++    '''doc'''
++    return x + A
+
+diff quiet: a function above if __name__ == "__main__"
+@@@ m.py
+-def f(x: int): return x + 1
++def f(x: int): return 1 + x
+ if __name__ == '__main__':
+     print(f(1))

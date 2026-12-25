@@ -107,17 +107,19 @@ The action writes nothing into your checkout, so it does not take `--write-tests
 
 1. **Pair.** Git gives the old and new files. Functions that differ only in comments, hints, docstrings or local
    names are skipped. Functions that use something of the same file that changed, came or went are included: a private
-   helper, a constant, a decorator, a method of a base class. A moved function is followed.
+   helper, a constant, a decorator, a method of a base class. A moved function is followed. Everything else that changed, down
+   to the order of two routes, is compared by its value or named: nothing is passed over without a word.
 2. **Guess.** Your code says what it wants: `row["price"] * 2` needs a mapping with a numeric `price`. Hints and
    defaults are used when they exist, and so are the literal arguments in your tests, docs and README.
 3. **Run.** Each version runs in its own process with the same clock, the same random numbers and the same input.
 4. **Aim.** Small probes report which branches ran and which values were compared. If the code asks `total > 500`,
    the next input has a total of 500.
 5. **Compare** the result, the exception and what it tells a program (a status, an exit code), changed arguments, public
-   state, the module's own variables, printed output, attempted side effects, and for objects, what the next call returns.
+   state, printed output, attempted side effects, and for objects, what the next call returns. Also what the call leaves
+   behind: the variables of your modules, the environment, the working folder, log levels and the like.
    A coroutine is awaited, an iterator is read, a context manager is entered, and a returned function is called.
 6. **Shrink and confirm.** The input is cut down, then repeated in fresh processes with other hash seeds, another clock
-   and other random numbers. If it does not hold every time, it is not reported.
+   and other random numbers. If it does not hold every time, it is not reported as a difference.
 
 ## Reading the answer
 
@@ -128,16 +130,18 @@ The action writes nothing into your checkout, so it does not take `--write-tests
 | `internal change` | A private helper differs, but the functions that use it do not. |
 | `not enough evidence`, `not tested` | It could not build good enough inputs, or a call cannot show what changed. It says why. |
 
-Not everything that changed is a function that can be called. The rest is named below the functions: code at the top of a
-file, a new order of fields, a constant that nothing here uses, a function or parameter that was removed or renamed, a file
-that cannot be parsed. In `--json`, `behavior_changed` is `true` when a difference was found, `false` when everything was
-compared and nothing differed, and `null` when something is still open.
+Not everything that changed is a function that can be called. Both versions are asked for the value of a constant or a class
+attribute: `TIMEOUT was 10 and is 30` is a difference too. What has no value to compare is named below the functions: code
+that runs when the file is imported, an import that registers something, a new order of fields or routes, a function or
+parameter that was removed or renamed, a file that cannot be parsed. In `--json`, `behavior_changed` is `true` when a
+difference was found, `false` when everything that changed was compared and nothing differed, and `null` when something is
+still open or those who use the code should know about it, such as a removed function.
 
 | Exit code | |
 | --- | --- |
 | `0` | No difference found in what could be tested. Read the rest of the report all the same. |
-| `1` | A function behaves differently. With `--strict` also: something could not be settled, was removed or was renamed. |
-| `2` | Nothing could be settled, a changed file could not be looked at, a name was removed that another file still imports, or the command was wrong. |
+| `1` | A function behaves differently, or a public value is another one. With `--strict` also: something is open, was removed or was renamed. |
+| `2` | Nothing could be settled, a changed file could not be looked at or imported, something is missing that is still used or imported, or the command was wrong. |
 
 A difference is not always a bug. Sometimes it is the reason for the change. Then the counterexample is the sentence
 your pull request was missing.
@@ -174,8 +178,8 @@ processes, but does not stop a new process from starting. You are told when ther
 
 The functions run on a copy. A commit gives its tracked files, all of them, so also a tracked `.env`. The working tree, or a
 folder inside a repository, adds new files, but not what git ignores and nothing hidden or named like a key (`*.pem`,
-`id_rsa`). A Python file that differs and that git ignores may be private: it is named, not compared, unless you add
-`--ignored`. Then, and outside a repository, only the names decide.
+`id_rsa`). A Python file that changed and stays out for one of these reasons may be private: it is named, not looked at. For
+two folders you can add `--ignored`. Then, and outside a repository, only the names decide.
 
 Reading is not blocked. `~` leads to the throw-away folder, but code that opens `/Users/you/.aws/credentials` by its full path
 can read it, and the value can end up in the report. So look at a report before you share it.
@@ -186,13 +190,17 @@ This protects you from ordinary code doing its ordinary job. It is not a jail fo
 
 ## Limits
 
-- Python 3.9 or newer, on macOS or Linux. Windows is untested. Only Python files are looked at.
+- Python 3.9 or newer, on macOS or Linux. Windows is untested. Only Python files are looked at, and no submodules.
 - It finds differences. It never proves that there are none.
 - Functions that need a database, a live service, a framework request or a large object graph usually end as
   `not enough evidence`. The tool says so instead of guessing.
-- A change is followed inside its own file, not into the files that import it. What a decorator or a base class from another
-  package sets up elsewhere (a route, a limit) cannot be seen from a call: when one of those changes, the answer is
-  `not enough evidence`.
+- A change is followed inside its own file, not into the files that import it, and not into subclasses in other files. What a
+  decorator or a base class from another package sets up elsewhere (a route, a limit) cannot be seen from a call: when one
+  of those changes, the answer is `not enough evidence`.
+- What a function changes inside an installed package is only compared for a plain `package.name = value` and for a list of
+  settings of Python itself: the environment, the working folder, `sys.path`, log levels, warning filters and a few more.
+- A docstring counts when the file itself reads `__doc__`. When only something from elsewhere may read it (a command line, a
+  tool for an AI), it is mentioned.
 - Inputs are arguments and the state of the object. The contents of files, environment variables and other modules are not
   varied.
 - Removed or renamed functions, parameters and fields are listed, not judged: whether someone needs them, you know better.

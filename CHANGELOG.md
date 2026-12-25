@@ -2,17 +2,24 @@
 
 ## 0.1.0 (unreleased)
 
-First version. Three independent reviews before the release led to these changes:
+First version. The independent reviews before the release, and thousands of random edits (`benchmarks/unsaid.py`), led to these
+changes:
 
-- Whatever changed is either compared or named. That covers decorators and base classes from other packages, code at the top
-  of a file, definitions after `else:`, setters, registered variants called `_`, the order of fields, and what was removed or
-  renamed. `behavior_changed` is `null`, not `false`, while something is open.
+- Whatever changed is either compared or named. Constants, fields and other names are asked for their value in both versions,
+  and another public value counts as a difference. Named are decorators and base classes from other packages, code that runs
+  when a file is imported, imports that do something, the order of fields, routes and lines where it can matter, definitions
+  after `else:`, setters, registered variants called `_`, and what came, went or was renamed, also whole files.
+  `behavior_changed` is `null`, not `false`, while something is open.
 - Functions are compared as well when only something they use changed, came or went: a removed helper, a new function called
-  `sum`, a method that a subclass now overrides. A name that was removed while another file still imports it gives exit code 2.
-- New in the comparison: the module's own variables, coroutines and iterators, context managers, what an error tells a
-  program (`status`, an exit code), a second look at the same object, equality and hashing, environment variables that are
+  `sum`, a method that a subclass now overrides, an attribute that a subclass has its own of. Something that is gone while it is
+  still used or imported gives exit code 2, and so does a new version that cannot be imported.
+- New in the comparison: what a call leaves behind in any module of the project, in the environment, the working folder, the
+  search path or the log settings, coroutines and iterators, context managers, what an error tells a program (`errno`,
+  `status`, an exit code), a second look at the same object, equality and hashing, environment variables that are
   looked for. `x.__eq__(1)` is judged as `x == 1`.
-- Folders: files that exist only once are named, and moved functions are followed. Files that git ignores are named too.
+- What depends on chance or on the clock is tried with other random numbers and at other times of the day.
+- Folders: files that exist only once are named, and moved functions are followed. Files that git ignores are named too, and
+  so are new Python files that are hidden. Those are never looked at.
 - A folder of the project in `PYTHONPATH`, or one that `pip install -e` points to, means the copy of the version under test.
 - Files in Git LFS are taken from the working tree when they are the same. Nothing is downloaded.
 - Only calls that both versions answered count towards "no difference found". When a package is missing for one version, or a

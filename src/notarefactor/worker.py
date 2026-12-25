@@ -17,7 +17,10 @@ import ast
 import asyncio
 import collections
 import contextlib
+import contextvars
 import copy
+import copyreg
+import dataclasses
 import datetime
 import decimal
 import enum
@@ -29,7 +32,9 @@ import importlib.machinery
 import importlib.util
 import inspect
 import io
+import itertools
 import json
+import logging
 import math
 import operator
 import os
@@ -39,6 +44,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import sys
 import time
 import types
@@ -68,9 +74,16 @@ def _nar_c(i, value):
     return result
 
 
-def _nar_h(i):
-    """An except handler or match case was entered."""
+def _nar_h(i, value=None):
+    """An except handler, a match case or a part that changed was entered."""
     HITS.add(i * 2 + 1)
+    return value
+
+
+def _nar_d(i, value=None):
+    """A statement that changed was not only entered, it also worked."""
+    HITS.add(i * 2)
+    return value
 
 
 def _nar_k(name, a, b):
@@ -84,16 +97,50 @@ def _nar_k(name, a, b):
 
 
 class Probe(ast.NodeTransformer):
-    def __init__(self):
+    def __init__(self, wanted=()):
         self.count = 0
         self.owner = {}
         self.stack = []
+        self.wanted = set(map(tuple, wanted))  # the parts that changed, see changes.pieces: did a call get there?
+        self.marks = {}  # {such a part: its number}
 
-    def new_id(self, both=True):
+    def new_id(self, both=True, kind="", node=None):
         i = self.count
         self.count += 1
-        self.owner[i] = (".".join(self.stack), both)
+        if both is not None:
+            self.owner[i] = (".".join(self.stack), both)
+        if node is not None and (kind, node.lineno, node.col_offset) in self.wanted:
+            self.marks["%s:%d:%d" % (kind, node.lineno, node.col_offset)] = i
         return i
+
+    def visit(self, node):
+        done = super().visit(node)
+        if not isinstance(node, ast.stmt) or ("s", node.lineno, node.col_offset) not in self.wanted:
+            return done
+        i, field = self.new_id(None, "s", node), self.WORK.get(type(node))
+        before, after = (ast.copy_location(ast.Expr(self.call(name, i, node)), node) for name in ("_nar_h", "_nar_d"))
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            done.body.insert(0, after)
+        elif field and getattr(node, field):
+            setattr(done, field, self.call("_nar_d", i, node, getattr(done, field)))
+        elif isinstance(node, self.SIMPLE):
+            return [before, done, after]
+        else:  # nothing of its own that can fail, or it is meant to
+            return [before, after, done]
+        return [before, done]
+
+    WORK = {ast.Return: "value", ast.For: "iter", ast.AsyncFor: "iter", getattr(ast, "Match", None): "subject"}
+    SIMPLE = (ast.Expr, ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Assert, ast.Delete, ast.Import, ast.ImportFrom)
+
+    @staticmethod
+    def call(name, i, node, *value):
+        return ast.copy_location(ast.Call(ast.Name(name, ast.Load()), [ast.Constant(i), *value], []), node)
+
+    def mark(self, kind, node, *value):
+        return self.call("_nar_h", self.new_id(None, kind, node), node, *value)
+
+    def block(self, body):
+        return [part for s in body for one in [self.visit(s)] for part in (one if isinstance(one, list) else [one])]
 
     def cond(self, node):
         # In a test only truthiness matters, so operands may safely become bools.
@@ -103,9 +150,9 @@ class Probe(ast.NodeTransformer):
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             node.operand = self.cond(node.operand)
             return node
-        if isinstance(node, (ast.Constant, ast.NamedExpr)):
+        if isinstance(node, ast.Constant):
             return self.visit(node)
-        i = self.new_id()
+        i = self.new_id(True, "c", node)
         call = ast.Call(ast.Name("_nar_c", ast.Load()), [ast.Constant(i), self.visit(node)], [])
         return ast.copy_location(call, node)
 
@@ -114,9 +161,10 @@ class Probe(ast.NodeTransformer):
         for field in ("body", "orelse"):
             part = getattr(node, field, None)
             if isinstance(part, list):
-                setattr(node, field, [self.visit(s) for s in part])
+                setattr(node, field, self.block(part))
             elif part is not None:
-                setattr(node, field, self.visit(part))
+                changed = ("e", part.lineno, part.col_offset) in self.wanted
+                setattr(node, field, self.mark("e", part, self.visit(part)) if changed else self.visit(part))
         return node
 
     visit_If = visit_While = visit_IfExp = _tested
@@ -130,19 +178,19 @@ class Probe(ast.NodeTransformer):
         node.ifs = [self.cond(c) for c in node.ifs]
         return node
 
-    def _entered(self, node, both=False):
-        i = self.new_id(both)
+    def _entered(self, node, place):
+        i = self.new_id(False, "h", place)
         mark = ast.Expr(ast.Call(ast.Name("_nar_h", ast.Load()), [ast.Constant(i)], []))
-        node.body = [ast.copy_location(mark, node.body[0])] + [self.visit(s) for s in node.body]
+        node.body = [ast.copy_location(mark, node.body[0])] + self.block(node.body)
         return node
 
     def visit_ExceptHandler(self, node):
-        return self._entered(node)
+        return self._entered(node, node)
 
     def visit_match_case(self, node):
         if node.guard is not None:
             node.guard = self.cond(node.guard)
-        return self._entered(node)
+        return self._entered(node, node.pattern)
 
     def visit_Compare(self, node):
         self.generic_visit(node)
@@ -155,7 +203,7 @@ class Probe(ast.NodeTransformer):
 
     def _scope(self, node):
         self.stack.append(node.name)
-        node.body = [self.visit(s) for s in node.body]
+        node.body = self.block(node.body)
         self.stack.pop()
         return node
 
@@ -212,9 +260,14 @@ class Missing:
         return ()
 
     def __or__(self, other):
-        return typing.Any
+        return Missing(object.__getattribute__(self, "_name") + " | ...")
 
     __ror__ = __or__
+
+    def __instancecheck__(self, other):
+        return bool(self._touch() and False)
+
+    __subclasscheck__ = __instancecheck__
 
     def __iter__(self):
         self._touch()
@@ -225,7 +278,7 @@ class Missing:
         return True
 
     def _op(self, *_):
-        return Missing(self._touch())
+        return Missing(self._touch() + " ...")
 
     __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = __truediv__ = _op
     __enter__ = _op
@@ -258,16 +311,40 @@ class TolerantImports(ast.NodeTransformer):
         return [ast.fix_missing_locations(part) for part in parts]
 
 
-PROBES = {}
-_nar_missing = Missing
+PROBES, MARKS, WANTED = {}, {}, []
+NOT_THERE = []  # imports of our file that fail although the package is there
+
+
+def _nar_missing(name):
+    e, where = sys.exc_info()[1], sys._getframe(1).f_code.co_filename
+    package, dot, _ = (getattr(e, "name", None) or "").partition(".")
+    if os.path.realpath(where) == OURS and (not isinstance(e, ModuleNotFoundError) or dot and package in sys.modules):
+        NOT_THERE.append(_scrub(str(e)).partition(" (")[0])
+    return Missing(name)
+
+
+def called_alone(tree):
+    """The names of functions that are called for what they do: nobody looks at what they return."""
+    names = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            read = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Expr) or isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and t.id not in read for t in n.targets):
+                    call = n.value.value if isinstance(n.value, ast.Await) else n.value
+                    names.add(getattr(call.func, "attr", getattr(call.func, "id", "")) if isinstance(call, ast.Call) else "")
+    return names
 
 
 def compile_module(source, path, probe):
-    tree = TolerantImports().visit(ast.parse(source, path))
+    tree = ast.parse(source, path)
+    ALONE.update(called_alone(tree))
+    tree = TolerantImports().visit(tree)
     if probe:
-        prober = Probe()
+        prober = Probe(WANTED)
         tree = prober.visit(tree)
         PROBES.update(prober.owner)
+        MARKS.update(prober.marks)
     return compile(ast.fix_missing_locations(tree), path, "exec", dont_inherit=True)
 
 
@@ -286,6 +363,8 @@ def install_loader(root, probed):
         def exec_module(self, module):
             module.__dict__.update(HELPERS)
             super().exec_module(module)
+            if LEFT is not None:
+                LEFT[module.__name__] = look_at(module)
 
     base = importlib.machinery.FileFinder.path_hook(
         (importlib.machinery.ExtensionFileLoader, importlib.machinery.EXTENSION_SUFFIXES),
@@ -301,7 +380,7 @@ def install_loader(root, probed):
     sys.path_importer_cache.clear()
 
 
-HELPERS = {"_nar_c": _nar_c, "_nar_h": _nar_h, "_nar_k": _nar_k, "_nar_missing": _nar_missing}
+HELPERS = {"_nar_c": _nar_c, "_nar_h": _nar_h, "_nar_d": _nar_d, "_nar_k": _nar_k, "_nar_missing": _nar_missing}
 
 # --------------------------------------------------------------------- side effects
 
@@ -429,7 +508,10 @@ def _audit(event, args):
                 return
             what = (event, " ".join(str(p) for p in paths))
         elif event == "subprocess.Popen":
-            what = ("run", repr(args[1]))
+            command, folder, env = args[1:4]
+            own = {k: v for k, v in (env or {}).items() if os.environ.get(k) != v}
+            what = ("run", repr(command) + (" in %s" % folder if folder else "") + (
+                " with %r in the environment%s" % (own, "" if os.environ.keys() <= env.keys() else " and nothing else") if env is not None else ""))
         elif event.startswith("socket."):
             what = ("network", repr(args[-1] if event == "socket.connect" else args[0]))
         else:
@@ -441,24 +523,39 @@ def _audit(event, args):
 
 # ---------------------------------------------------------------------- determinism
 
-NOW = 1735689600.0  # 2025-01-01T00:00:00Z
+NOW = 1735689600  # 2025-01-01T00:00:00Z
+TICK = 2.0 ** -20  # about a microsecond. Sums of it are exact, so a stretch of time is the same on every clock
 
 
 class _Clock:
     """Time only moves when the code looks at it or waits, by the same amount in both versions."""
     start = NOW
     ticks = 0
-    step = 1e-6
+    step = TICK
     waited = 0.0
+    seeded = "not called"
+
+    @classmethod
+    def passed(cls, asleep=True):
+        cls.ticks += 1
+        return cls.waited * asleep + cls.ticks * cls.step
 
     @classmethod
     def now(cls):
-        cls.ticks += 1
-        return cls.start + cls.waited + cls.ticks * cls.step
+        return cls.start + cls.passed()
 
     @classmethod
     def wait(cls, seconds):
-        cls.waited += max(0.0, float(seconds))
+        cls.waited += math.ceil(max(0.0, float(seconds)) / TICK) * TICK
+
+
+reseed = random.seed
+
+
+def roll(n):
+    """Another roll of the dice at another time of another day. 0 is the usual one."""
+    reseed(n)
+    _Clock.start, _Clock.step = NOW + int(n * 9.37 * 86400), 2.0 ** -7 * (1 + n % 13) if n else TICK
 
 
 class _NoWait(selectors.DefaultSelector):
@@ -472,12 +569,20 @@ class _NoWait(selectors.DefaultSelector):
 
 
 def freeze():
-    """Everything that reads the clock reads ours, so date.today() and time.strftime("%F") agree."""
-    time.time = _Clock.now
-    time.time_ns = lambda: int(_Clock.now() * 1e9)
-    time.monotonic = time.perf_counter = time.process_time = time.thread_time = _Clock.now
-    time.monotonic_ns = time.perf_counter_ns = time.process_time_ns = time.thread_time_ns = time.time_ns
-    time.clock_gettime, time.clock_gettime_ns = lambda _id, /: _Clock.now(), lambda _id, /: time.time_ns()
+    """Everything that reads the clock reads ours, so date.today() and time.strftime("%F") agree. As in real life, a stretch of
+    time is the same on every clock, but what they show is not."""
+    for name, start, asleep in (("time", None, True), ("monotonic", 2 ** 16, True), ("perf_counter", 2 ** 16, True),
+                                ("process_time", 8, False), ("thread_time", 4, False)):
+        def read(start=start, asleep=asleep):
+            return (_Clock.start if start is None else start) + _Clock.passed(asleep)
+
+        def read_ns(start=start, asleep=asleep):
+            return (_Clock.start if start is None else start) * 10 ** 9 + int(_Clock.passed(asleep) * 1e9)
+        setattr(time, name, lambda read=read: read())
+        setattr(time, name + "_ns", lambda read=read_ns: read())
+    real_time = getattr(time, "CLOCK_REALTIME", 0)
+    time.clock_gettime = lambda which, /: time.time() if which == real_time else time.monotonic()
+    time.clock_gettime_ns = lambda which, /: time.time_ns() if which == real_time else time.monotonic_ns()
     time.sleep = _Clock.wait
 
     def at_our_time(real):
@@ -487,6 +592,10 @@ def freeze():
     time.localtime, time.gmtime, time.ctime = map(at_our_time, (time.localtime, time.gmtime, time.ctime))
     time.asctime = lambda *when: real_asctime(*when or (time.localtime(),))
     time.strftime = lambda form, /, *when: real_strftime(form, *when or (time.localtime(),))
+    def seed(a=None, version=2):
+        _Clock.seeded = _scrub(repr(a))[:200]
+        reseed(a, version)
+    random.seed = seed
     os.getpid = lambda: 4242
     os.urandom = random._urandom = lambda n: bytes(random.getrandbits(8) for _ in range(n))
     uuid.uuid4 = lambda: uuid.UUID(int=random.getrandbits(128), version=4)
@@ -506,26 +615,35 @@ def freeze():
 
         @classmethod
         def now(cls, tz=None):
-            return real_datetime.fromtimestamp(_Clock.now(), tz)
+            return cls.fromtimestamp(_Clock.now(), tz)
 
         @classmethod
         def utcnow(cls):
-            return real_datetime.fromtimestamp(_Clock.now(), datetime.timezone.utc).replace(tzinfo=None)
+            return cls.fromtimestamp(_Clock.now(), datetime.timezone.utc).replace(tzinfo=None)
 
         @classmethod
         def today(cls):
-            return real_datetime.fromtimestamp(_Clock.now())
+            return cls.fromtimestamp(_Clock.now())
+
+        def date(self):
+            return FrozenDate(self.year, self.month, self.day)
 
     class FrozenDate(real_date, metaclass=_Meta):
         _real = real_date
 
         @classmethod
         def today(cls):
-            return real_date.fromtimestamp(_Clock.now())
+            return cls.fromtimestamp(_Clock.now())
+
+    def as_real(self):
+        return "datetime." * (type(self) in (FrozenDatetime, FrozenDate)) + self._real.__repr__(self)
 
     for frozen, real in ((FrozenDatetime, real_datetime), (FrozenDate, real_date)):
         frozen.__name__ = frozen.__qualname__ = real.__name__
-        frozen.__module__ = "datetime"
+        frozen.__module__, frozen.__repr__ = "datetime", as_real
+        for name in ("min", "max"):
+            end = getattr(real, name)
+            setattr(frozen, name, frozen(*(end.timetuple()[:3] if real is real_date else end.timetuple()[:6] + (end.microsecond,))))
     datetime.datetime, datetime.date = FrozenDatetime, FrozenDate
 
 
@@ -546,14 +664,16 @@ def _scrub(text):
 
 
 class _Budget:
-    def __init__(self, left=MAX_NODES):
-        self.left = left
+    """How many parts of a value are looked at. With ``quiet`` nothing may be used up: the value is still needed."""
+    def __init__(self, left=MAX_NODES, quiet=False):
+        self.left, self.quiet = left, quiet
 
 
 def canon(v, budget, seen, depth=0):
     """A JSON-able description that is equal in both processes when the values are equal."""
     budget.left -= 1
     if budget.left < 0 or depth > 40:
+        INNER.append("cut")
         return ["..."]
     t = type(v)
     if v is None or t is bool:
@@ -597,8 +717,13 @@ def canon(v, budget, seen, depth=0):
         return ["re", v.pattern if isinstance(v.pattern, str) else v.pattern.hex(), int(v.flags)]
     if isinstance(v, re.Match):
         return ["match", list(v.span()), canon(v.groups(), budget, seen, depth + 1)]
+    if isinstance(v, contextvars.ContextVar):
+        return ["o", "ContextVar", [["value", canon(v.get(None), budget, seen, depth + 1)]]]
     if isinstance(v, BaseException):
         return ["exc", t.__qualname__, canon(v.args, budget, seen, depth + 1)]
+    if isinstance(v, logging.Logger):  # it also keeps a private table of the levels it was asked for
+        told = {"name": v.name, "level": v.level, "disabled": v.disabled, "propagate": v.propagate, "handlers": [type(h).__name__ for h in v.handlers]}
+        return ["o", t.__name__, [[k, canon(told[k], budget, seen, depth + 1)] for k in sorted(told)]]
     if depth == 0 and isinstance(v, (types.FunctionType, functools.partial)):
         return ["fn", try_out(v)]
     if isinstance(v, (contextlib._GeneratorContextManager, contextlib._AsyncGeneratorContextManager)):
@@ -613,15 +738,25 @@ def canon(v, budget, seen, depth=0):
                             if not k.startswith("_") and not callable(x)] if isinstance(v, type) else []]
     if isinstance(v, types.MethodType):
         return ["name", v.__qualname__]
+    if budget.quiet and (hasattr(v, "__next__") or getattr(v, "size", 0) and hasattr(v, "tobytes") and v.nbytes > 20000):
+        return ["r", t.__qualname__, digest(["b", v.tobytes().hex()]) if hasattr(v, "tobytes") else _scrub(repr(v))]
     if hasattr(v, "tolist") and hasattr(v, "dtype"):
         return ["array", str(v.dtype), list(getattr(v, "shape", ())),
                 canon(v.tolist(), budget, seen, depth + 1)]
     if hasattr(v, "__next__"):
         out = []
-        for x in v:
-            out.append(canon(x, budget, seen, depth + 1))
+        if depth == 0:
+            READ.append(out)
+        v = iter(v)
+        while True:
+            try:
+                out.append(canon(next(v), budget, seen, depth + 1))
+            except StopIteration as e:
+                out += [["return", canon(e.value, budget, seen, depth + 1)]] * (e.value is not None)
+                break
             if len(out) >= MAX_ITEMS:
                 out.append(["..."])
+                INNER.append("cut")
                 break
         return ["iter", out]
     state = {}
@@ -653,10 +788,10 @@ def canon(v, budget, seen, depth=0):
 def properties(v):
     out = {}
     for name in dir(type(v)):
-        if not name.startswith("_") and isinstance(inspect.getattr_static(type(v), name, None),
-                                                   (property, functools.cached_property)):
-            try:
-                out[name] = getattr(v, name)
+        kind = inspect.getattr_static(type(v), name, None)
+        if not name.startswith("_") and isinstance(kind, (property, functools.cached_property)):
+            try:  # looking must not fill a cache
+                out[name] = kind.func(v) if hasattr(kind, "func") and name not in vars(v) else getattr(v, name)
             except Exception as e:
                 out[name] = e
             if len(out) >= 8:
@@ -712,7 +847,109 @@ def try_with(v, error):
         return ["exc", type(e).__name__, "for an error inside" if error else ""]
 
 
-INNER = []  # what the result holds that could not be judged: "made" inside the function, or a "silent" function
+# What the code does with the functions it is given: [name, is it only called for what it does?, digest of the arguments, digest that
+# also knows what was passed by name, the arguments as text, the names of the last ones, what became of the answer]
+GIVEN, HANDED = [], []  # and the answers that can change: (row, answer, digest of what it was)
+ALONE = set()  # see called_alone
+LISTEN = False
+
+
+def _given(name, fn):
+    """A function to pass in. It does as it is told, and what it is asked for is written down."""
+    def given(*args, **kwargs):
+        row = None
+        if LISTEN and len(GIVEN) < 200:
+            told = [canon(x, _Budget(2000, quiet=True), {}, 1) for x in (*args, *kwargs.values())]
+            row = [name, name.rsplit(".", 1)[-1] in ALONE, digest([loosen(c) for c in told]), digest([told, list(kwargs)]),
+                   [show(x, c)[:300] for x, c in zip((*args, *kwargs.values()), told)], list(kwargs), ""]
+            GIVEN.append(row)
+        answer = fn(*args, **kwargs)
+        if row and can_change(answer):
+            HANDED.append((row, answer, digest(loosen(canon(answer, _Budget(2000, quiet=True), {}, 1)))))
+        return answer
+    given.__name__ = given.__qualname__ = "<lambda>"
+    return given
+
+
+def _mock(name, return_value=None, side_effect=None):
+    """What unittest.mock.Mock makes of these two."""
+    answers = iter(side_effect) if isinstance(side_effect, list) else itertools.repeat(return_value if side_effect is None else side_effect)
+
+    def answer(*_args, **_kwargs):
+        one = next(answers)
+        if isinstance(one, BaseException):
+            raise one
+        return one
+    return _given(name, answer)
+
+
+def _async_mock(name, **how):
+    asked = _mock(name, **how)
+
+    async def given(*args, **kwargs):
+        try:
+            return asked(*args, **kwargs)
+        except StopIteration:
+            raise StopAsyncIteration from None
+    return given
+
+
+class Naming(ast.NodeTransformer):
+    """Every function inside an argument gets a name, so that its calls can be told apart: db.save, done, rows[0].get"""
+
+    def __init__(self, name):
+        self.name = name
+
+    def under(self, part, node):
+        was, self.name = self.name, self.name + part
+        node, self.name = self.visit(node), was
+        return node
+
+    def visit_Call(self, node):
+        mock = getattr(node.func, "id", "") in ("Mock", "AsyncMock")
+        node.args = [ast.Constant(self.name)] * mock + [self.visit(a) for a in node.args]
+        node.keywords = [ast.keyword(k.arg, self.under("()" if mock else "." + k.arg, k.value)) for k in node.keywords]
+        return node
+
+    def visit_Lambda(self, node):
+        node.body = self.under("()", node.body)
+        return ast.Call(ast.Name("_given", ast.Load()), [ast.Constant(self.name), node], [])
+
+    def visit_List(self, node):
+        node.elts = [self.under("[%d]" % i, x) for i, x in enumerate(node.elts)]
+        return node
+
+    visit_Tuple = visit_List
+
+    def visit_Dict(self, node):
+        node.values = [self.under("[%s]" % ast.unparse(k), x) for k, x in zip(node.keys, node.values)]
+        return node
+
+
+@functools.lru_cache(4000)
+def _compiled(text, name):
+    tree = ast.parse(text, mode="eval")
+    if "lambda" in text or "Mock(" in text:
+        tree = ast.fix_missing_locations(Naming(name).visit(tree))
+    return compile(tree, "<string>", "eval")
+
+
+def value_of(text, name=""):
+    """What an argument stands for."""
+    return eval(_compiled(text, name), dict(NAMES))
+
+
+def answers_changed():
+    """The code may also work on what a given function gave it: user = db.get(1); user.name = "x"."""
+    for row, answer, was in HANDED:
+        c = canon(answer, _Budget(2000, quiet=True), {}, 1)
+        now = digest(loosen(c))
+        if now != was:
+            row[2], row[6] = digest([row[2], now]), plain(c)[:300]
+
+
+INNER = []  # what the result holds that could not be judged: "made" inside the function, a "silent" function, or "cut" off
+READ = []  # what the iterator that was returned gave so far
 
 
 def _echo(*args, **_kwargs):
@@ -722,27 +959,31 @@ def _echo(*args, **_kwargs):
 def try_out(fn, more=True):
     """A returned function (a closure, a decorator) is what it does, not its name."""
     try:
-        need = [p for p in inspect.signature(fn).parameters.values()
-                if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-        many = any(p.kind is p.VAR_POSITIONAL for p in inspect.signature(fn).parameters.values())
+        signature = inspect.signature(fn, follow_wrapped=False).parameters.values()  # what it takes, not what it says it takes
+        need = [p for p in signature if p.default is p.empty and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        counts = [len(need) + n for n in (1, 2, 0, 3)] if any(p.kind is p.VAR_POSITIONAL for p in signature) else [len(need)]
+        named = [{"key": 5}] * any(p.kind is p.VAR_KEYWORD for p in signature)
     except (TypeError, ValueError):
-        need, many = [], None
+        counts, named = [], []
     out, useful = [], False
-    for row in ((1, 2, 3, 4), ("a", "b", "c", "d"), (2.5, 0, -1, 7), ([3, 1], [2], [], [0]), (_echo, 1, "a", _echo)) \
-            if many is not None else ():
-        args = row[:len(need) or (1 if many else 0)]
-        given = ", ".join("a function" if x is _echo else repr(x) for x in args)
-        try:
-            value = settle(fn(*args))
-            deeper = more and isinstance(value, (types.FunctionType, functools.partial)) and value is not _echo
-            inner = try_out(value, False) if deeper else None
-            useful = useful or not deeper or any(how == "ret" for how, _, _ in inner)
-            out.append(["ret", ["fn", inner] if deeper else canon(value, _Budget(), {}, 1), given])
-        except Timeout:
-            raise
-        except Exception as e:
-            out.append(["exc", type(e).__name__, given])
-        if not args:
+    rows = ((1, 2, 3, 4), ("a", "b", "c", "d"), (2.5, 0, -1, 7), ([3, 1], [2], [], [0]), (_echo, 1, "a", _echo))
+    for row, names in [(row, {}) for row in rows] + [((8, 9, 6, 7), names) for names in named] if counts else ():
+        for args in (row[:n] for n in counts):
+            given = ", ".join(["a function" if x is _echo else repr(x) for x in args] + ["%s=%r" % pair for pair in names.items()])
+            try:
+                value = settle(fn(*args, **names))
+                deeper = more and isinstance(value, (types.FunctionType, functools.partial)) and value is not _echo
+                inner = try_out(value, False) if deeper else None
+                useful = useful or not deeper or any(how == "ret" for how, _, _ in inner)
+                said = ["ret", ["fn", inner] if deeper else canon(value, _Budget(), {}, 1), given]
+            except Timeout:
+                raise
+            except Exception as e:
+                said = ["exc", type(e).__name__, given]
+            if said[:2] != ["exc", "TypeError"]:  # with *args nobody can tell how many it takes
+                break
+        out.append(said)
+        if not args and not named:
             break
     if more and not useful:
         INNER.append("silent")
@@ -764,6 +1005,8 @@ def loosen(c, hidden=False):
         return ["n", "%d" % x if math.isfinite(x) and x == int(x) and abs(x) < 1e15 else "%.10g" % x]
     if tag in ("l", "iter"):  # a list and a tuple are close, but an iterator works only once
         return [tag, [loosen(x, hidden) for x in c[-1]]]
+    if tag == "return":
+        return [tag, loosen(c[1], hidden)]
     if tag == "fn" and isinstance(c[1], list):
         return ["fn", [["ret", loosen(x[1], hidden)] if x[0] == "ret" else x[:2] for x in c[1]]]
     if tag == "with":
@@ -825,6 +1068,8 @@ def plain(c):
         return repr(c[1])
     if tag == "l":
         return "[" + ", ".join(plain(x) for x in c[2]) + "]"
+    if tag == "return":
+        return "and returns " + plain(c[1])
     if tag == "d":
         return "{" + ", ".join("%s: %s" % (plain(k), plain(v)) for k, v in c[2]) + "}"
     if tag == "o":
@@ -872,7 +1117,7 @@ def _blank(cls, **attrs):
     return obj
 
 
-NAMES["_blank"] = _blank
+NAMES.update(_blank=_blank, _given=_given, Mock=_mock, AsyncMock=_async_mock)
 STANDARD = frozenset(NAMES)
 
 SIMPLE = {int: "int", float: "float", str: "str", bool: "bool", bytes: "bytes", complex: "float",
@@ -901,6 +1146,9 @@ def spec_of(ann, depth=0):
     if isinstance(ann, type) and ann in SIMPLE:
         return {"t": SIMPLE[ann]}
     origin, args = typing.get_origin(ann), typing.get_args(ann)
+
+    def part(i):
+        return spec_of(args[i], depth + 1) if i < len(args) else None
     if origin is not None:
         if origin is typing.Union or origin is getattr(types, "UnionType", None):
             return {"t": "union", "o": [spec_of(a, depth) for a in args]}
@@ -911,19 +1159,18 @@ def spec_of(ann, depth=0):
         if origin in (typing.ClassVar, typing.Final):
             return spec_of(args[0], depth) if args else None
         if origin is collections.abc.Callable:
-            return {"t": "callable", "r": spec_of(args[1], depth + 1) if len(args) == 2 else None}
+            return {"t": "callable", "r": part(1)}
         if isinstance(origin, type):
             if issubclass(origin, tuple):
-                if len(args) == 2 and args[1] is Ellipsis:
-                    return {"t": "tuple", "e": spec_of(args[0], depth + 1)}
+                if not args or len(args) == 2 and args[1] is Ellipsis:
+                    return {"t": "tuple", "e": part(0)}
                 return {"t": "tuple", "f": [spec_of(a, depth + 1) for a in args]}
             if issubclass(origin, collections.abc.Mapping):
-                return {"t": "dict", "k": spec_of(args[0], depth + 1), "v": spec_of(args[1], depth + 1)}
+                return {"t": "dict", "k": part(0), "v": part(1)}
             if issubclass(origin, collections.abc.Set):
-                return {"t": "set", "e": spec_of(args[0], depth + 1)}
-            if issubclass(origin, collections.abc.Iterable):
-                kind = "iter" if issubclass(origin, collections.abc.Iterator) else "list"
-                return {"t": kind, "e": spec_of(args[0], depth + 1)}
+                return {"t": "set", "e": part(0)}
+            if issubclass(origin, collections.abc.Iterable):  # an Iterable may be something that can be read only once
+                return {"t": "iter" if issubclass(origin, collections.abc.Iterator) else "list", "e": part(0), "once": origin is collections.abc.Iterable}
         return None
     if not isinstance(ann, type):
         bound = getattr(ann, "__supertype__", None)
@@ -1013,7 +1260,7 @@ def siblings(cls):
 
 
 TARGETS = {}
-MODULE = None
+MODULE = ROOT = None
 
 
 def module_file(module):
@@ -1033,6 +1280,7 @@ def describe(module, qual):
     info = {"kind": "function", "params": [], "line": code and code.co_firstlineno}
     if isinstance(owner, type):
         class_spec(owner)  # so that a call can name it
+        info["called"] = getattr(obj, "__name__", None)
         if isinstance(raw, (staticmethod, classmethod)):
             info["kind"] = "function"
         elif isinstance(raw, property) or not callable(raw):
@@ -1052,6 +1300,7 @@ def describe(module, qual):
     if not callable(obj):
         return {"error": "not callable"}
     info["own"] = code is not None and os.path.realpath(code.co_filename) == module_file(module)
+    info["called"] = getattr(obj, "__name__", None)
     info["params"] = params_of(obj)
     TARGETS[qual] = (None, obj, "function")
     return info
@@ -1087,6 +1336,30 @@ def run_async(work):
         loop.close()
 
 
+LOGGED = []
+
+
+def note_logging():
+    """What the code logs is a detail, also where its level is switched off and nobody would see it."""
+    real = logging.Logger.isEnabledFor
+
+    def message(msg, args):
+        try:
+            named = len(args) == 1 and args[0] and isinstance(args[0], collections.abc.Mapping)
+            return _scrub(str(msg) % (args[0] if named else args) if args else str(msg))[:200]
+        except Exception:
+            return "..."
+
+    def isEnabledFor(self, level):
+        said = sys._getframe(1)
+        if CALLING and not ASKING and len(LOGGED) < 40 and said.f_code.co_filename == real.__code__.co_filename and "msg" in said.f_locals:
+            said = said.f_locals
+            LOGGED.append("%s %s%s" % (logging.getLevelName(level), message(said["msg"], said.get("args", ())),
+                                       " with the traceback" * bool((said.get("kwargs") or {}).get("exc_info"))))
+        return real(self, level)
+    logging.Logger.isEnabledFor = isEnabledFor
+
+
 def settle(value):
     """Run a coroutine to its end; leave everything else alone."""
     if inspect.iscoroutine(value):
@@ -1108,17 +1381,33 @@ def describe_state(values):
     return [canon(v, budget, {}, 1) for v in values]
 
 
+UMASK = os.umask(0o022)
+os.umask(UMASK)
+REAL_TIME = time.time
+
+
 def files_left():
+    """[name, digest, size, what is special] for the files and links that lie there now, and for folders that are empty or that
+    not everybody may enter."""
     found = []
-    for folder, _dirs, names in os.walk(BOX):
-        for name in sorted(names):
+    for folder, dirs, names in os.walk(BOX):
+        for name in dirs + names:
             path = os.path.join(folder, name)
-            try:
-                with open(path, "rb") as f:
+            data, about, look = b"", [], os.lstat(path)
+            rights, a_folder = stat.S_IMODE(look.st_mode), stat.S_ISDIR(look.st_mode)
+            if stat.S_ISLNK(look.st_mode):
+                about.append("a link to " + _scrub(os.readlink(path)))
+            else:
+                about += ["mode %o" % rights] * (rights != (0o777 if a_folder else 0o666) & ~UMASK)
+                about += ["dated " + time.strftime("%F", time.gmtime(look.st_mtime))] * (abs(REAL_TIME() - look.st_mtime) > 86400)
+            if a_folder:
+                if not about and os.listdir(path):
+                    continue
+                about.insert(0, "a folder")
+            else:
+                with contextlib.suppress(OSError), open(path, "rb") as f:
                     data = f.read(200000)
-            except OSError:
-                data = b""
-            found.append([os.path.relpath(path, BOX), hashlib.sha1(data).hexdigest()[:12], len(data)])
+            found.append([os.path.relpath(path, BOX), hashlib.sha1(data).hexdigest()[:12], len(data), ", ".join(about)])
     return sorted(found)
 
 
@@ -1128,38 +1417,51 @@ def clear_box():
     try:
         for name in os.listdir(BOX):
             path = os.path.join(BOX, name)
-            shutil.rmtree(path, True) if os.path.isdir(path) and not os.path.islink(path) \
-                else os.unlink(path)
+            if os.path.islink(path) or not os.path.isdir(path):
+                os.unlink(path)
+                continue
+            os.chmod(path, 0o700)
+            for folder, dirs, _names in os.walk(path):
+                for inner in (os.path.join(folder, d) for d in dirs):
+                    if not os.path.islink(inner):
+                        os.chmod(inner, 0o700)
+            shutil.rmtree(path, True)
     finally:
         _inside = False
     TOUCHED = False
 
 
-def play(obj, step):
-    """One more call on the same object, described like the main one."""
+def play(obj, step, first=None):
+    """One more call on the same object, described like the main one. Is what it gives the very same thing as the ``first`` time?"""
     try:
         value = getattr(obj, step["m"])
         if not step.get("property"):
-            value = settle(value(*[eval(a, dict(NAMES)) for a in step["a"]], **{k: eval(a, dict(NAMES)) for k, a in step["k"].items()}))
+            value = settle(value(*[value_of(a, step["m"]) for a in step["a"]], **{k: value_of(a, step["m"]) for k, a in step["k"].items()}))
         c = canon(value, _Budget(), {})
-        return {"k": "ret", "l": digest(loosen(c)), "v": show(value, c)}
-    except Timeout:
+        return {"k": "ret", "l": digest(loosen(c)), "v": show(value, c), "one": value is first and can_change(value)}
+    except (Timeout, KeyboardInterrupt, GeneratorExit):
         raise
-    except Exception as e:
+    except BaseException as e:  # also SystemExit
         return {"k": "exc", "l": type(e).__name__, "v": _scrub("%s: %s" % (type(e).__name__, e))[:300]}
 
 
+def is_code(text):
+    """E42, not_found, a.b and NOTFOUND are for programs. Ordinary words and sentences are for people."""
+    return not re.search(r"\s", text) and (len(text) > 1 and text.isupper() or bool(re.search(r"[\d_]|\w[.:/]\w", text)))
+
+
 def telling(e):
-    """What an error says to a program: an exit code, a status, a field. Sentences are for people."""
+    """What an error says to a program: an exit code, an errno, a status, a field. The wording is kept apart, under ""."""
     if isinstance(e, SystemExit):
         said = {"exit code": 0 if e.code is None else e.code if isinstance(e.code, int) else 1}
-    elif type(e).__module__ == "builtins":
-        return {}
     else:
-        said = dict({k: v for k, v in getattr(e, "__dict__", {}).items() if not k.startswith("_")}, **{
-            str(i): x for i, x in enumerate(e.args) if not (isinstance(x, str) and " " in x)})
-    said = {k: canon(x, _Budget(200), {}, 1) for k, x in said.items()}
-    return {k: [digest(loosen(c)), plain(c)[:100]] for k, c in said.items()}
+        said = {k: getattr(e, k) for k in ("errno", "value") if hasattr(type(e), k) and getattr(e, k) is not None}
+        said.update({k: v for k, v in getattr(e, "__dict__", {}).items() if not k.startswith("_")})
+        if type(e) is not KeyError:  # which key is missing first depends on the order of the lines
+            said.update({str(i): x for i, x in enumerate(e.args) if (not isinstance(x, str) or is_code(x)) and x is not said.get("errno")})
+    words = {k: v for k, v in said.items() if isinstance(v, str) and " " in v}
+    said = {k: canon(x, _Budget(200, quiet=True), {}, 1) for k, x in said.items() if k not in words}
+    return dict({k: [digest(loosen(c)), plain(c)[:100]] for k, c in said.items()}, **{"": [digest(sorted(words.items())), ""]})
 
 
 def lacking(error, args, kwargs, obj):
@@ -1183,22 +1485,302 @@ def lacking(error, args, kwargs, obj):
 
 
 def public_state(obj):
-    c = canon(obj, _Budget(), {}, 1)  # only look: asking its methods would change it
+    c = canon(obj, _Budget(quiet=True), {}, 1)  # only look: asking its methods would change it
     fields = [f for f in c[2] if str(f[0])[:1] != "."] if isinstance(c, list) and c and c[0] == "o" else [["value", c]]
     return {str(k).lstrip("@"): [digest(loosen(v)), plain(v)[:200]] for k, v in fields if not str(k).startswith("_")}
 
 
-def module_state(names):
-    """The module's own plain data under these names, such as SEEN or Box.made."""
-    out = {}
-    for path in names:
-        value = sys.modules[MODULE]
-        for part in path.split("."):
-            value = getattr(value, part, value)
-        if isinstance(value, (type(None), bool, int, float, str, bytes, tuple, list, dict, set, frozenset, collections.deque)):
-            c = canon(value, _Budget(), {}, 1)
-            out[path] = [digest(loosen(c)), plain(c)[:200]]
+# ------------------------------------------------------- what lies outside of the function
+
+GONE = object()
+ATOMS = (type(None), bool, int, float, complex, str, bytes)
+CELLS = {}    # {target: {name: Cell}}
+HOLDERS = {}  # {target: [(prefix, module or class, the names it had the last time)]}
+SHARED = {}   # the same variable is one cell for every function
+AROUND = {}
+
+
+def kind_of(v):
+    """1: plain data that can never change. 2: plain data that can. 0: there is something else in it."""
+    left = [200000]
+
+    def look(v):
+        left[0] -= 1
+        if type(v) in ATOMS:
+            return 1
+        if left[0] < 0 or type(v) not in (tuple, frozenset, list, set, dict, collections.deque):
+            return 0
+        kinds = set(map(look, v)) | (set(map(look, v.values())) if type(v) is dict else set())
+        return 0 if 0 in kinds else 1 if type(v) in (tuple, frozenset) and 2 not in kinds else 2
+    try:
+        return look(v)
+    except RecursionError:  # it contains itself
+        return 0
+
+
+class Cell:
+    """One variable that a call may change, and what was in it the last time somebody looked."""
+
+    def __init__(self, holder, name):
+        self.holder, self.name = holder, name
+        self.keep(getattr(holder, name, GONE))
+
+    def keep(self, value):
+        self.value, self.kind = value, kind_of(value)
+        self.last = copy.deepcopy(value) if self.kind == 2 else value if self.kind == 1 else self.tell(value)
+
+    @staticmethod
+    def tell(value):
+        """A digest, a text, and a digest that includes what is private."""
+        if value is GONE:
+            return ["gone", "gone", "gone"]
+        c = canon(value, _Budget(2000, quiet=True), {}, 5)
+        return [digest(loosen(c)), plain(c)[:200], digest(loosen(c, True))]
+
+    def look(self):
+        """What is in it now, if that is something else than the last time."""
+        value = getattr(self.holder, self.name, GONE)
+        if value is self.value and (self.kind == 1 or self.kind == 2 and value == self.last):
+            return None
+        before, now = self.last if self.kind == 0 else self.tell(self.last), self.tell(value)
+        if value is not self.value or before != now:
+            self.keep(value)
+        return now if before != now else None
+
+
+def of_project(module):
+    path = getattr(module, "__file__", None)
+    return bool(path) and (os.path.realpath(path) + os.sep).startswith(ROOT + os.sep)
+
+
+def module_of(v):
+    return v if isinstance(v, types.ModuleType) else sys.modules.get(getattr(v, "__module__", None)) \
+        if isinstance(v, (type, types.FunctionType)) else None
+
+
+def variables(module):
+    """(name, holder, its name there, value) for everything that a module of the project and its classes hold."""
+    for key, value in list(vars(module).items()):
+        if key[:2] != "__" and key not in HELPERS:
+            yield "%s.%s" % (module.__name__, key), module, key, value
+            if isinstance(value, type) and module_of(value) is module:
+                for part, inner in list(vars(value).items()):
+                    if part[:2] != "__" and module_of(inner) is None and not hasattr(type(inner), "__get__"):
+                        yield "%s.%s.%s" % (module.__name__, key, part), value, part, inner
+
+
+LEFT = None  # {module: what its variables held as soon as it was loaded}
+
+
+def look_at(module):
+    return {name: Cell.tell(value)[2] for name, _, _, value in variables(module) if module_of(value) is None and not isinstance(value, property)}
+
+
+def left_behind():
+    """What loading our file changed in other files of the project, and in Python itself."""
+    out = {"": digest(AROUND)}
+    for name, before in LEFT.items():
+        if name in sys.modules and name != MODULE:
+            out.update({k: v for k, v in look_at(sys.modules[name]).items() if v != before.get(k)})
     return out
+
+
+def cells(labels, holders):
+    """{name: Cell} for the variables behind these names, and for those in every other module of the project that they lead to.
+    A class of this module goes to the holders: a call may give it a new name."""
+    home, out, waiting = sys.modules[MODULE], {}, []
+
+    def add(name, holder, key, value):
+        if not isinstance(value, (Missing, property, staticmethod, classmethod, types.FunctionType, types.BuiltinFunctionType)):
+            where = id(holder), key
+            SHARED[where] = SHARED.get(where) or Cell(holder, key)
+            out.setdefault(name, SHARED[where])
+    for label in labels:
+        holder, value, name = None, home, ""
+        for name in label.split("."):
+            holder, value = value, getattr(value, name, GONE) if value is not GONE else GONE
+        if module_of(value) not in (None, home):
+            waiting.append(module_of(value))
+        elif isinstance(value, type):
+            holders.append((label + ".", value, set(vars(value))))
+        elif module_of(value) is None and holder is not GONE:
+            add(label, holder, name, value)
+    seen = {home}
+    while waiting and len(out) < 3000:
+        module = waiting.pop()
+        if module in seen or not of_project(module):
+            continue
+        seen.add(module)
+        for name, holder, key, value in variables(module):
+            if module_of(value) is None:
+                add(name, holder, key, value)
+            elif module_of(value) is not module:
+                waiting.append(module_of(value))
+    return out
+
+
+SETTINGS = {
+    "os.getcwd()": os.getcwd, "sys.path": lambda: sys.path, "sys.argv": lambda: sys.argv, "random.seed()": lambda: _Clock.seeded,
+    "decimal.getcontext()": decimal.getcontext, "warnings.filters": lambda: [f[:3] for f in warnings.filters[:9]],
+    "sys.getrecursionlimit()": sys.getrecursionlimit, "sys.excepthook": lambda: sys.excepthook,
+    "signal.getsignal(SIGTERM)": lambda: signal.getsignal(signal.SIGTERM), "signal.getsignal(SIGINT)": lambda: signal.getsignal(signal.SIGINT),
+}
+
+
+def surroundings():
+    """The environment, the log settings and a few settings of Python itself, as text."""
+    out = {"os.environ[%r]" % k: _scrub(repr(v)) for k, v in os.environ.items()}
+    out.update({k: _scrub(str(look())) for k, look in SETTINGS.items()})
+    loggers = [("root", logging.root)] + [(n, x) for n, x in sorted(logging.root.manager.loggerDict.items()) if isinstance(x, logging.Logger)]
+    for name, log in loggers:
+        said = [log.level, log.disabled, log.propagate] + [
+            [type(h).__name__, h.level, getattr(h.formatter, "_fmt", None)] for h in log.handlers]
+        if said != [0, False, True] and said != [30, False, True]:
+            out["logging.%s" % name] = "at level %s with %s" % (logging.getLevelName(log.level), said[3:] or "no handler") + " and disabled" * log.disabled
+    if logging.root.manager.disable:
+        out["logging.disable"] = str(logging.root.manager.disable)
+    return out
+
+
+def outside_changes(target):
+    """{name: what is in it now} for everything outside of the function that is not as it was the last time."""
+    global AROUND
+    out = {}
+    table = CELLS.get(target, {})
+    for name, cell in table.items():
+        told = cell.look()
+        if told:
+            out[name] = told
+    for prefix, holder, names in HOLDERS.get(target, ()):
+        for name in vars(holder).keys() - names:
+            names.add(name)
+            if prefix + name not in table and not callable(vars(holder)[name]):
+                table[prefix + name] = Cell(holder, name)
+                out[prefix + name] = Cell.tell(vars(holder)[name])
+    before, AROUND = AROUND, surroundings()
+    if AROUND != before:
+        for name in set(before) | set(AROUND):
+            if before.get(name) != AROUND.get(name):
+                text = AROUND.get(name, "not set")
+                out[name] = [text, text, text]
+    if os.getcwd() != BOX:
+        os.chdir(BOX)
+        AROUND = surroundings()
+    return out
+
+
+class Unknown(Exception):
+    pass
+
+
+def by_name(v, module, path, moved):
+    """A function or class stands for itself, if that is what is found under its name. A decorated one may only be called so."""
+    found = sys.modules.get(module)
+    for part in path.split("."):
+        found = getattr(found, part, GONE)
+    if found is not v and not (isinstance(v, type) and module == "builtins"):  # NoneType is nowhere to be found
+        raise Unknown()
+    first, dot, rest = path.partition(".")
+    full = "%s.%s" % (module, first)
+    return ["name", moved.get(full, full) + dot + rest]
+
+
+def spell(v, moved, seen, left):
+    """A value in full, so that two processes can compare it. Unknown if there may be more to it than can be told."""
+    left[0] -= 1
+    t = type(v)
+    if left[0] < 0:
+        raise Unknown()
+    if t in ATOMS:
+        return [t.__name__, _scrub(repr(v))]
+    if isinstance(v, Missing):
+        name = object.__getattribute__(v, "_name")
+        if re.search(r"[^\w.]", name):  # nobody knows what it would have been
+            raise Unknown()
+        return ["name", name]
+    if isinstance(v, types.ModuleType):  # `import xml.dom` and `import xml.sax` give the same module with other things in it
+        return ["name", v.__name__] + sorted(n for n in sys.modules if n.startswith(v.__name__ + ".") and hasattr(v, "__path__"))
+    if isinstance(v, (type, types.FunctionType, types.BuiltinFunctionType)) and typing.get_origin(v) is None:
+        return by_name(v, v.__module__, v.__qualname__, moved)
+    if id(v) in seen:
+        return ["ref", seen[id(v)]]
+    seen[id(v)] = len(seen)
+    KEEP.append(v)  # an id is only worth something while the object lives
+
+    def inside(x):
+        return spell(x, moved, seen, left)
+    if typing.get_origin(v) is not None:  # List[int] and list[int], Optional[int] and int | None are the same
+        origin = typing.get_origin(v)
+        union = origin in (typing.Union, getattr(types, "UnionType", None))
+        return ["hint", "union" if union else inside(origin), [inside(a) for a in typing.get_args(v)]]
+    if isinstance(v, typing.TypeVar):
+        return ["hint", v.__name__, [inside(a) for a in v.__constraints__], inside(v.__bound__)]
+    if isinstance(v, typing.ForwardRef):
+        return ["hint", v.__forward_arg__]
+    if isinstance(v, enum.Enum):
+        return ["enum", inside(t), v.name, inside(v.value)]
+    if t in (list, tuple, collections.deque):
+        return [t.__name__, [inside(x) for x in v]]
+    if t in (set, frozenset):
+        return [t.__name__, sorted((spell(x, moved, {}, left) for x in v), key=json.dumps)]
+    if t is dict:
+        return ["dict", [[inside(k), inside(x)] for k, x in v.items()]]
+    if t is re.Pattern:
+        return ["re", _scrub(repr(v.pattern)), int(v.flags)]
+    if isinstance(v, dataclasses.Field):
+        return ["field", [[k, inside(getattr(v, k, None))] for k in ("default", "default_factory", "init", "repr", "hash", "compare", "kw_only")
+                          if getattr(v, k, None) is not dataclasses.MISSING] + [str(v._field_type), sorted(map(repr, v.metadata.items()))]]
+    try:  # whatever can be pickled says itself what it is made of
+        made = copyreg.dispatch_table[t](v) if t in copyreg.dispatch_table else v.__reduce_ex__(4)
+    except Exception:
+        raise Unknown()
+    if isinstance(made, str):  # it only says where it can be found. In a file that changed, that is no answer
+        if getattr(v, "__module__", None) in (MODULE, None) and made != "Ellipsis":
+            raise Unknown()
+        return by_name(v, v.__module__ if made != "Ellipsis" else "builtins", made, moved)
+    parts = [list(x) if hasattr(x, "__next__") else x for x in made]
+    return ["made", [inside(x) for x in parts]]
+
+
+KEEP = []
+FIELD = {"default_factory": dataclasses.MISSING, "init": True, "repr": True, "hash": None, "compare": True, "kw_only": False}
+
+
+def look_up(label, moved):
+    """What a name of the module stands for: a digest of all of it, a looser one if it is nothing but plain data, a text, and
+    whether it can never change. None if it cannot be told."""
+    value = sys.modules[MODULE]
+    try:
+        for name in label.split("."):
+            if name == "__doc__":  # functions keep it somewhere else
+                value = value.__doc__
+            elif isinstance(value, enum.EnumMeta) and name in value.__members__:
+                value = value.__members__[name]
+            elif isinstance(value, type) and name in getattr(value, "__dataclass_fields__", ()):
+                value = value.__dataclass_fields__[name]
+            else:
+                value = inspect.getattr_static(value, name)
+        KEEP.clear()
+        if isinstance(value, (type, types.FunctionType)) and (value.__module__, value.__qualname__) == (MODULE, label):
+            return None  # Point = namedtuple("Point", "x y"): its name says nothing about it
+        c = spell(value, moved, {}, [200000])
+    except Exception:
+        return None
+    text = c[1] if c[0] == "name" else None
+    if isinstance(value, enum.Enum):
+        value = value.value
+    elif isinstance(value, dataclasses.Field):
+        special = ["%s=%r" % (k, getattr(value, k)) for k, usual in FIELD.items() if getattr(value, k, usual) not in (usual, dataclasses.MISSING)]
+        value = value.default if value.default is not dataclasses.MISSING else GONE
+        if special or value is GONE:
+            text = "a field with " + ", ".join(special + (["no default"] if value is GONE else ["default=%r" % (value,)]))
+    kind = kind_of(value)
+    try:
+        text = _scrub(repr(value) if text is None else text)[:20000]
+    except Exception:
+        text = "..."
+    return {"d": digest(c), "l": digest(loosen(canon(value, _Budget(200000), {}, 1))) if kind else None,
+            "v": text if " object at 0x" not in text else "...", "fixed": kind == 1 or c[0] in ("name", "re", "enum"), "name": c[0] == "name"}
 
 
 def handed_back(value, obj, args):
@@ -1207,6 +1789,22 @@ def handed_back(value, obj, args):
     places = [("", value)] + [("." + k, x) for o in (value, obj) for k, x in list(getattr(o, "__dict__", {}).items())[:40]
                               if not k.startswith("_")]
     return sorted({name for name, x in places if any(x is y for y in given + [obj] * (name == "" and obj is not None))})
+
+
+def can_change(v):
+    """A list, a dictionary, an object with fields: whoever holds it can change it."""
+    return isinstance(v, (list, dict, set, bytearray, collections.deque)) or bool(getattr(v, "__dict__", None)) and not isinstance(
+        v, (type, types.FunctionType, types.ModuleType, logging.Logger, BaseException, enum.Enum, functools.partial)) \
+        and not getattr(getattr(v, "__dataclass_params__", None), "frozen", False)
+
+
+def is_kept(value, obj, given, target):
+    """Does the code hold on to what it returned? Then a caller who changes it also changes what the next one gets."""
+    if not can_change(value) or any(value is x for x in [obj] + given):
+        return False
+    held = [getattr(obj, "__dict__", {})] + [cell.value for cell in CELLS.get(target, {}).values()]
+    return any(value is x for x in held) or any(value is x for box in held if isinstance(box, (dict, list, tuple, set, collections.deque))
+                                                and len(box) < 5000 for x in (list(box.values()) if isinstance(box, dict) else box))
 
 
 def twins(obj):
@@ -1223,7 +1821,7 @@ def private_state(obj):
     found = {}
     for k, v in list(getattr(obj, "__dict__", {}).items())[:40]:
         if k.startswith("_"):
-            found[k] = digest(loosen(canon(v, _Budget(2000), {}, 1), True))
+            found[k] = digest(loosen(canon(v, _Budget(2000, quiet=True), {}, 1), True))
     return found
 
 
@@ -1232,8 +1830,53 @@ OPERATORS = {"__%s__" % n: getattr(operator, n) for n in (
 OPERATORS.update({"__and__": operator.and_, "__or__": operator.or_})
 
 
+LOOKED = set()  # what a call asked for: "argv", the command line, or "stdin", what is typed in
+
+
+class Words(list):
+    """The command line. It remembers that somebody wanted more than the name of the program."""
+
+    def __getitem__(self, i):
+        LOOKED.update(["argv"] * (i != 0))
+        return super().__getitem__(i)
+
+    def __iter__(self):
+        LOOKED.add("argv")
+        return super().__iter__()
+
+    def __len__(self):
+        LOOKED.add("argv")
+        return super().__len__()
+
+
+class Typed(io.BytesIO):
+    """What is typed in or comes through a pipe. It remembers that somebody wanted it."""
+
+
+def _asking(name):
+    def asked(self, *args):
+        LOOKED.add("stdin")
+        return getattr(io.BytesIO, name)(self, *args)
+    return asked
+
+
+for _name in ("read", "read1", "readinto", "readinto1", "readline", "readlines", "__next__"):
+    setattr(Typed, _name, _asking(_name))
+
+
+def set_world(world):
+    """The environment variables, the command line and the input that a call finds."""
+    os.environ.update(world.get("env", {}))
+    sys.argv[1:] = world.get("argv", [])
+    text = world.get("stdin", "").encode("utf-8", "replace")
+    try:
+        sys.stdin.buffer.seek(0), sys.stdin.buffer.truncate(), io.BytesIO.write(sys.stdin.buffer, text), sys.stdin.seek(0)
+    except (ValueError, AttributeError, OSError):  # somebody closed it
+        sys.stdin = io.TextIOWrapper(Typed(text), encoding="utf-8")
+
+
 def run_call(call, limit):
-    global CALLING, _inside
+    global CALLING, LISTEN, _inside
     owner, attr, kind = TARGETS[call["target"]]
     if call.get("as", kind) != kind:  # used the way the old version is used: a property that became a method is no property
         name, kind = call["target"].rsplit(".", 1)[-1], call["as"]
@@ -1244,12 +1887,17 @@ def run_call(call, limit):
     MISSING_USED.clear()
     BLANKS.clear()
     ASKED.clear()
-    other = call.get("other")  # another roll of the dice, to see whether the result depends on it
-    random.seed(1 if other else 0)
-    _Clock.ticks, _Clock.waited, _Clock.step = 0, 0.0, 7e-3 if other else 1e-6
-    _Clock.start = call.get("now", NOW)
+    LOGGED.clear()
+    READ.clear()
+    GIVEN.clear()
+    HANDED.clear()
+    roll(call.get("other") or 0)
+    _Clock.step *= not call.get("still")
+    _Clock.ticks, _Clock.waited, chance = 0, 0.0, random.getstate()
+    _Clock.start = int(call.get("now", _Clock.start))
     out, err = io.StringIO(), io.StringIO()
-    res = {}
+    res, later, value, world = {}, "", None, call.get("world", {})
+    set_world(world)
     try:
         set_timers(limit)
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
@@ -1257,9 +1905,10 @@ def run_call(call, limit):
             warnings.simplefilter("always")
             CALLING = True
             try:
-                args = [eval(a, dict(NAMES)) for a in call["args"]]
-                kwargs = {k: eval(a, dict(NAMES)) for k, a in call["kwargs"].items()}
-                obj = eval(call["self"], dict(NAMES)) if owner is not None else None
+                names = call.get("names", [])
+                args = [value_of(a, names[i] if i < len(names) else "args[%d]" % i) for i, a in enumerate(call["args"])]
+                kwargs = {k: value_of(a, k) for k, a in call["kwargs"].items()}
+                obj = value_of(call["self"], "self") if owner is not None else None
                 for step in call.get("prep", ()):
                     play(obj, step)
             except Timeout:
@@ -1267,15 +1916,17 @@ def run_call(call, limit):
             except BaseException as e:
                 return {"k": "setup", "x": type(e).__name__, "v": _scrub(str(e))[:200]}
             begin, inner = (public_state(obj), private_state(obj)) if owner is not None else ({}, {})
-            shared = module_state(call.get("watch", ()))
+            outside_changes(call["target"])  # those that other calls left behind
             HITS.clear()
             PAIRS.clear()
+            LOOKED.clear()
             out.seek(0), out.truncate(0), err.seek(0), err.truncate(0)
             source = call["args"] + list(call["kwargs"].values())
             # Looking at an iterator or a file uses it up, so look at a twin instead.
             once = any("iter(" in text or "IO(" in text for text in source)
-            before = describe_state([eval(text, dict(NAMES)) for text in source] if once
+            before = describe_state([value_of(text) for text in source] if once
                                     else args + list(kwargs.values()))
+            LISTEN = True
             try:
                 if call.get("skip"):  # only the calls around it, to see whose doing a difference is
                     value = None
@@ -1286,14 +1937,18 @@ def run_call(call, limit):
                 if value is NotImplemented and attr in OPERATORS:  # then Python asks the other side, or gives up
                     value = OPERATORS[attr](obj, *args)
                 later = "a coroutine" if inspect.iscoroutine(value) else \
-                    "an asynchronous iterator" if hasattr(value, "__anext__") else ""
+                    "an asynchronous iterator" if hasattr(value, "__anext__") else "an iterator" if hasattr(value, "__next__") else ""
+                early = later and [out.tell() + err.tell() > 0, len(EFFECTS), len(LOGGED)]
                 value = settle(value)
                 INNER.clear()
                 own = value is not None and any(value is x for x in [obj] + args + list(kwargs.values()))
                 c = canon(value, _Budget(), {}, 1 if own else 0)
                 loose = loosen(c)
                 res = {"k": "ret", "d": digest(c), "l": digest(loose), "v": plain(c) if call.get("full") else show(value, c),
-                       "aw": later, "in": sorted(set(INNER)), "own": handed_back(value, obj, args + list(kwargs.values()))}
+                       "aw": later * (later != "an iterator"), "at": early, "in": sorted(set(INNER)),
+                       "own": handed_back(value, obj, args + list(kwargs.values())), "kept": is_kept(value, obj, args + list(kwargs.values()), call["target"])}
+                if isinstance(value, types.FunctionType):
+                    res["nm"] = value.__name__ if "<locals>" not in value.__qualname__ else ""
                 if call["target"].endswith(".__init__"):
                     res["same"], res["hash"] = twins(value)
                 if has_object(loose):
@@ -1309,16 +1964,22 @@ def run_call(call, limit):
                 if gap:
                     return {"k": "gap", "need": gap, "v": _scrub(str(e))[:200], "c": sorted(HITS)}
                 names = [k.__name__ for k in type(e).__mro__]
-                res = {"k": "exc", "x": type(e).__name__, "mro": names[:-1],
+                res = {"k": "exc", "x": type(e).__name__, "mro": names[:-1], "aw": later, "got": plain(["l", "", READ[0]]) if READ and READ[0] else "",
                        "v": _scrub("%s: %s" % (type(e).__name__, e))[:400],
                        "says": telling(e)}
+            finally:
+                LISTEN = False
+            if GIVEN:
+                answers_changed()
+                res["calls"] = list(GIVEN)
+            if LOOKED:
+                res["look"] = sorted(LOOKED)
             after = describe_state(args + list(kwargs.values()))
             moved = [(i, c) for i, (b, c) in enumerate(zip(before, after)) if b != c and loosen(b) != loosen(c)]
             if moved:
                 res["m"] = digest([loosen(c) for c in after])
                 res["mv"] = [[i, plain(c)[:300]] for i, c in moved]
-            now = module_state(shared)
-            res["g0"], res["g"] = list(now), {k: v for k, v in now.items() if v[0] != shared[k][0]}
+            res["g"] = outside_changes(call["target"])
             res["q"], res["z"] = sorted(ASKED), _Clock.waited
             if warned:
                 res["w"] = sorted({"%s: %s" % (w.category.__name__, _scrub(str(w.message))[:200]) for w in warned})
@@ -1327,19 +1988,26 @@ def run_call(call, limit):
                 res["i0"], res["i"] = inner, private_state(obj)
                 if call.get("post"):
                     res["then"] = play(obj, call["post"])
-                    res["again"] = play(obj, {"m": call["target"].rsplit(".", 1)[-1], "property": kind == "property",
-                                              "a": call["args"], "k": call["kwargs"]})
+            if call.get("post") and owner is not None or call.get("twice"):
+                holder, name = (obj, attr) if owner is not None else (types.SimpleNamespace(it=attr), "it")
+                _Clock.waited += 3600 if call.get("twice") else 0  # what is remembered for too long is only seen later
+                res["again"] = play(holder, {"m": name, "property": kind == "property", "a": call["args"], "k": call["kwargs"]}, value)
+                res["kept"] = res.get("kept") or res["again"].pop("one", False) and value is not obj
     except Timeout:
         res = {"k": "hang", "v": "still running after %.1f s" % limit}
     finally:
         set_timers(0)
-        CALLING = False
+        CALLING = LISTEN = False
+        for name in world.get("env", ()):
+            os.environ.pop(name, None)
     if MISSING_USED:
         return {"k": "missing", "v": MISSING_USED[0]}
     if out.getvalue():
         res["o"] = _scrub(out.getvalue())[:2000]
     if err.getvalue():
         res["e"] = _scrub(err.getvalue())[:2000]
+    if LOGGED:
+        res["lg"] = list(LOGGED)
     if EFFECTS:
         res["f"] = [list(e) for e in EFFECTS[:20]]
     if TOUCHED:
@@ -1349,6 +2017,8 @@ def run_call(call, limit):
         if left:  # a temporary file that is gone again changed nothing
             res["files"] = left
         clear_box()
+    if _Clock.ticks or random.getstate() != chance:
+        res["dice"] = "chance" if random.getstate() != chance else "clock"
     res["c"] = sorted(HITS)
     res["p"] = [p for p in PAIRS if all(not isinstance(x, bytes) for x in p)]
     return res
@@ -1374,15 +2044,20 @@ def run_tests(cfg):
     for body in cfg["tests"]:
         out = io.StringIO()
         capsys = types.SimpleNamespace(readouterr=lambda: types.SimpleNamespace(out=out.getvalue(), err=""))
+        was, env = (sys.argv, sys.stdin), dict(os.environ)
+        monkeypatch = types.SimpleNamespace(setenv=os.environ.__setitem__, setattr=lambda name, value: setattr(sys, name[4:], value))
         try:
             set_timers(20)
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                exec(body, {"pytest": pytest, "capsys": capsys, "__name__": "generated"})
+                exec(body, {"pytest": pytest, "capsys": capsys, "monkeypatch": monkeypatch, "__name__": "generated"})
             passed.append(True)
         except (Exception, Timeout):
             passed.append(False)
         finally:
             set_timers(0)
+            sys.argv, sys.stdin = was
+            for name in os.environ.keys() - env.keys():
+                del os.environ[name]
     return {"ok": True, "passed": passed}
 
 
@@ -1417,31 +2092,42 @@ def enter(cfg):
     close_gaps()
 
 
-def this_version(path, project, root):
-    """PYTHONPATH and "pip install -e" lead to the project as it is now. Take the copy of the version under test."""
+def this_version(path, originals, root):
+    """PYTHONPATH and "pip install -e" lead to the project as it is now. Take the copy of the version under test. When two
+    folders are compared, each one is an original, and what only the other one has is not for this version (None)."""
     real = os.path.realpath(path)
-    if not project or not (real + os.sep).startswith(project + os.sep):
+    around = [p for p in originals if p and (real + os.sep).startswith(p + os.sep)]
+    if not around:
         return path
-    copy_ = os.path.join(root, os.path.relpath(real, project))
-    return copy_ if os.path.exists(copy_) else path  # what git does not know (a virtual environment) stays where it is
+    nearest = max(around, key=len)
+    copy_ = os.path.join(root, os.path.relpath(real, nearest))
+    # What git does not know (a virtual environment) was not copied and stays where it is.
+    return copy_ if os.path.exists(copy_) else path if nearest == originals[0] else None
 
 
 def load(cfg):
+    global ROOT, MODULE, AROUND, LEFT, OURS
     root = cfg["root"]
+    ROOT = os.path.realpath(root)
     for path in {root, os.path.realpath(root), cfg["box"], os.path.realpath(cfg["box"])}:
         ROOTS.append((path, "<project>"))
     for path in {os.path.dirname(root), os.path.dirname(os.path.realpath(root))}:
         ROOTS.append((path, "<project>/.."))
     ROOTS.sort(key=lambda pair: len(pair[0]), reverse=True)
+    LEFT = {} if cfg["left"] else None
+    roll(cfg.get("other", 0))
     freeze()
     path = os.path.join(root, cfg["file"])
-    install_loader(root, {os.path.realpath(path)})
+    OURS = os.path.realpath(path)
+    WANTED[:] = cfg["marks"]
+    install_loader(root, {OURS})
     folders = [os.path.join(root, cfg["import_root"]), root, os.path.join(root, "src")]
     sys.path[:0] = [f for f in dict.fromkeys(os.path.normpath(f) for f in folders) if os.path.isdir(f)]
     enter(cfg)
     note_questions(root)
+    note_logging()
     name = cfg["module"]
-    sys.argv = [path]
+    sys.argv, sys.stdin = Words([path]), io.TextIOWrapper(Typed(), encoding="utf-8")
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         if name in sys.modules or name in getattr(sys, "stdlib_module_names", ()) \
                 or not all(part.isidentifier() for part in name.split(".")):
@@ -1455,9 +2141,8 @@ def load(cfg):
             exec(code, module.__dict__)
         else:
             module = importlib.import_module(name)
-    global MODULE
     MODULE = module.__name__
-    info = {}
+    ran, info = sorted(HITS), {}
     for qual in cfg["targets"]:
         try:
             info[qual] = describe(module, qual)
@@ -1467,24 +2152,32 @@ def load(cfg):
     for i, (qual, both) in PROBES.items():
         branches.setdefault(qual, []).extend([i * 2 + 1, i * 2] if both else [i * 2 + 1])
     names = {n: c.__module__ for n, c in NAMES.items() if isinstance(c, type) and n not in STANDARD}
-    return {"ok": True, "info": info, "branches": branches, "names": names,
+    told = {n: look_up(n, cfg["moved"]) for n in cfg["names"]}
+    for qual, labels in cfg["targets"].items():
+        HOLDERS[qual] = [("", module, set(vars(module)))]
+        CELLS[qual] = cells(labels + [qual.rpartition(".")[0]] * ("." in qual), HOLDERS[qual])
+    AROUND = surroundings()
+    return {"ok": True, "info": info, "branches": branches, "marks": MARKS, "ran": ran, "names": names, "values": told,
+            "left": left_behind() if cfg["left"] else None,
+            "not_there": NOT_THERE,
+            "watched": {qual: [n for n, cell in table.items() if cell.value is not GONE] for qual, table in CELLS.items()},
             "stand_ins": [n for n, v in vars(module).items() if isinstance(v, Missing)],
             "python": "%d.%d" % sys.version_info[:2]}
 
 
 def main():
     cfg = json.loads(sys.argv[1])  # our own folder, the first one, must not shadow the project's modules
-    sys.path[:] = [this_version(p, cfg["project"], cfg["root"]) for p in cfg["path"] + sys.path[1:]]
+    sys.path[:] = filter(None, [this_version(p, cfg["originals"], cfg["root"]) for p in cfg["path"] + sys.path[1:]])
     for finder in sys.meta_path:  # the other way in which "pip install -e" leads to the project
         table = getattr(sys.modules.get(getattr(finder, "__module__", "")), "MAPPING", None)
         if isinstance(table, dict):
-            table.update({name: this_version(p, cfg["project"], cfg["root"]) for name, p in table.items() if isinstance(p, str)})
+            table.update({name: this_version(p, cfg["originals"], cfg["root"]) or p for name, p in table.items() if isinstance(p, str)})
     wire_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
     wire_out = os.fdopen(os.dup(1), "w", encoding="utf-8")
     null = os.open(os.devnull, os.O_RDWR)
     os.dup2(null, 0), os.dup2(null, 1), os.dup2(null, 2)
     sys.dont_write_bytecode = True
-    sys.setrecursionlimit(600)
+    sys.setrecursionlimit(5000)  # a long chain of "elif" is a deep tree
 
     def send(obj):
         wire_out.write(json.dumps(obj) + "\n")
@@ -1499,6 +2192,7 @@ def main():
         send({"ok": False, "error": _scrub("%s: %s" % (type(e).__name__, e))[:500]})
         return
     send(ready)
+    sys.setrecursionlimit(600)
     for line in wire_in:
         call = json.loads(line)
         try:

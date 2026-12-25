@@ -117,9 +117,6 @@ class Dog:
 
 
 class WhatIsNotTested(Case):
-    def open_notes(self, document):
-        return " ".join(n for n in document["other_changes"] if "not tested" in n)
-
     def test_definitions_outside_the_usual_places(self):
         old = '''
 import functools
@@ -168,21 +165,23 @@ for name in ("a", "b"):
 
 print("ready")
 '''
-        for a, b, said in (("self._n = value", "self._n = value + 1", "Box.n (line 10)"),
-                           ("result += i", "result += i + 1", "total (line 15)"),
-                           ("return x + 1", "return x + 2", "pick (line 23)"),
-                           ('return "int"', 'return "INT"', "_ (line 29)"),
-                           ("x * 2", "x * 3", "double"),
-                           ("LIMIT = 10", "LIMIT = 11", "LIMIT"),
-                           ("size = 5", "size = 7", "Settings.size"),
-                           ("print(name)", "print(name * 2)", "name"),
-                           ('"ready"', '"steady"', "code outside of functions")):
+        for a, b, said, verdicts in (
+                ("self._n = value", "self._n = value + 1", "Box.n (line 10) changed and was not tested", {}),
+                ("result += i", "result += i + 1", "total (line 15) changed and was not tested", {}),
+                ("return x + 1", "return x + 2", "pick (line 23) changed and was not tested", {"pick": "untested"}),
+                ('return "int"', 'return "INT"', "_ (line 29) changed and was not tested", {"show": "different"}),
+                ("x * 2", "x * 3", "double changed and was not tested", {}),
+                ("print(name)", "print(name * 2)", "code outside of functions changed and was not tested", {}),
+                ('"ready"', '"steady"', "code outside of functions changed and was not tested", {}),
+                ("LIMIT = 10", "LIMIT = 11", "LIMIT was 10 and is 11", {}),
+                ("size = 5", "size = 7", "Settings.size was 5 and is 7", {})):
             with self.subTest(change=b):
                 self.assertEqual(old.count(a), 1)
                 code, found, document = self.compare(old, old.replace(a, b))
-                self.assertEqual((code, found), (2, {}))
-                self.assertIn(said + " changed and was not tested", self.open_notes(document))
-                self.assertIs(document["behavior_changed"], None)
+                differs = " was " in said and "not tested" not in said or "different" in verdicts.values()
+                self.assertEqual({n: f["verdict"] for n, f in found.items()}, verdicts)
+                self.assertEqual((code, document["behavior_changed"]), (1, True) if differs else (2, None))
+                self.assertEqual(document["other_changes"], ["new.py: " + said])
                 self.assertEqual(self.compare(old, old.replace(a, b), "--strict")[0], 1)
         for a, b in (("HINTED = 3", "HINTED: int = 3"), ("hinted = 6", "hinted: int = 6"), ("result += i", "result += i  # sum"),
                      ("self._n = value", "self._n = value\n\n\n    # done")):

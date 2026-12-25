@@ -169,7 +169,7 @@ def trial(job):
             with open(os.path.join(folder, side, file), "w") as f:
                 f.write(text)
         old_root, new_root = os.path.join(folder, "old"), os.path.join(folder, "new")
-        units, _ = changes.plan(old_root, new_root, [(file, file)], [qual])
+        units, *_ = changes.plan(old_root, new_root, [(file, file)], [qual])
         units = [u for u in units if u.name == qual]
         if not units:
             return None

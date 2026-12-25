@@ -59,8 +59,10 @@ class WhatMoves(Case):
         self.assertEqual({n: (f["verdict"], f["reason"]) for n, f in found.items()},
                          {"total": ("different", "moved"), "same": ("same", "changed")})
         self.assertEqual(sorted(document["other_changes"]), [
-            "a.py: LIMIT, Reader, main were removed",
-            "app/__main__.py runs as soon as it is imported, so what changed in it was not tested: helper"])
+            "a.py was removed: LIMIT, Reader, main",
+            "a.py: RATE, total are now in b.py",
+            "app/__main__.py runs as soon as it is imported, so what changed in it was not tested: helper",
+            "b.py is new: main"])
 
     def test_two_folders(self):
         for folder, files in (("one", OLD), ("two", NEW)):

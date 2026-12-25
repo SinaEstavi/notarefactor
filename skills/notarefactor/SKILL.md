@@ -17,9 +17,10 @@ You changed code and believe it still does the same thing. Check, instead of re-
    makes it a short one.) It needs no tests, no configuration and no API key. It compares the working tree with `HEAD`, or
    the branch with `main` when nothing is uncommitted. Name a base yourself with `notarefactor main`.
 
-2. Read `behavior_changed`: `true` means that a difference was found, `false` that everything that changed was compared and
-   nothing differed. `null` means that something is still open: name it in your answer. It is in `other_changes` (code
-   that is no function, something removed or renamed) or in a function with the verdict `weak` or `untested`.
+2. Read `behavior_changed`: `true` means that a difference was found, in a function or in a public value such as
+   `TIMEOUT was 10 and is 30`. `false` means that everything that changed was compared and nothing differed. `null` means that
+   something is still open, or that those who use the code should know about it: name it in your answer. It is in
+   `other_changes` (code that is no function, something removed or renamed) or in a function with the verdict `weak` or `untested`.
 
    Then read `functions[].verdict`:
 
@@ -38,7 +39,8 @@ You changed code and believe it still does the same thing. Check, instead of re-
    name is taken, choose another one.
 
 Exit codes: `0` no difference found in what could be tested, `1` behaviour changed, `2` nothing could be settled, a changed
-file could not be looked at, or a name was removed that another file still imports. With `--strict`, anything open is a `1`.
+file could not be looked at or imported, or something is missing that is still used or imported. With `--strict`, anything
+open is a `1`.
 
 For a dependency or Python upgrade, compare the same code in two environments:
 
