@@ -30,7 +30,8 @@ You changed code and believe it still does the same thing. Check, instead of re-
 3. Never edit a test or the counterexample to make the difference disappear.
 
 4. For the pull request, paste the output of `notarefactor --markdown`.
-   To keep the old behaviour pinned, add `--write-tests tests/test_kept_behaviour.py`.
+   To keep the old behaviour pinned, add `--write-tests tests/test_kept_behaviour.py`. It never replaces a file: if that
+   name is taken, choose another one.
 
 Exit codes: `0` nothing found, `1` behaviour changed, `2` nothing could be settled.
 

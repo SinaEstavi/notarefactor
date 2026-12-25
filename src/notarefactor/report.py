@@ -134,8 +134,9 @@ def tests(results, proven):
 
     ``proven`` runs the drafts on both versions, with the real clock and real chance, and returns
     the ones that pass on the old version and fail on the new one. Only those are written.
+    Without any, there is nothing to write and the answer is None.
     """
-    out, left, drafts = [], [], []
+    out, left, drafts, used = [], [], [], set()
     for n, r in enumerate(results):
         for i, e in enumerate([r.example] + r.more if r.verdict == DIFFERENT else []):
             drafts.append((n, i, e, one_test(r.unit, e)))
@@ -143,12 +144,14 @@ def tests(results, proven):
     for n, i, e, body in drafts:
         unit = results[n].unit
         if (n, i) in good:
-            title = re.sub(r"\W+", "_", unit.name).strip("_").lower() + ("_%d" % (i + 1) if i else "")
+            title = unique(re.sub(r"\W+", "_", unit.new.module + "_" + unit.name).strip("_").lower(), used)
             needs = "capsys" if "capsys." in "".join(body) else ""
             out += ["", "", "def test_%s(%s):" % (title, needs)] + ["    " + line for line in body]
         else:
             left += ["# %s: %s" % (unit.name, e.call.replace("\n", "; ")),
                      "#   before: " + e.before.replace("\n", " "), "#   after:  " + e.after.replace("\n", " ")]
+    if not good:
+        return None
     head = ['"""How the old code behaved, recorded by notarefactor (%s).' % URL, "",
             "Each test passed on the old version and fails on the new one. Delete a test if that",
             "change was intended.", '"""']
@@ -157,6 +160,16 @@ def tests(results, proven):
     if left:
         out += ["", "", "# Also different, but not something a short test can hold on to:"] + left
     return "\n".join(head + out) + "\n"
+
+
+def unique(name, used):
+    """The name, with a number if it is taken: a second test of the same name would replace the first."""
+    free, n = name, 1
+    while free in used:
+        n += 1
+        free = "%s_%d" % (name, n)
+    used.add(free)
+    return free
 
 
 def one_test(unit, e):

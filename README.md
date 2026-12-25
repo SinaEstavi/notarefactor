@@ -90,14 +90,16 @@ If a verdict is "different", fix it or name the change and its counterexample in
 
 `--markdown` prints a block for the pull request. `--write-tests FILE` turns the counterexamples into pytest
 tests that hold the old behaviour. Each of those tests is run first: it is only written if it passes on the old
-version and fails on the new one.
+version and fails on the new one. Without such a test no file is written, and a file that exists is only replaced
+if you add `--overwrite`.
 
-In GitHub Actions the report goes to the job summary (`fail: true` makes it a gate):
+In GitHub Actions the report goes to the job summary. A run that breaks always fails the job. `fail: true` makes it a gate:
+then changed behaviour (exit code 1) and an unsettled result (2) fail it too.
 
 ```yaml
 - uses: actions/checkout@v4
   with: { fetch-depth: 0 }
-- uses: SinaEstavi/notarefactor@main
+- uses: SinaEstavi/notarefactor@main    # better: the full commit SHA of the version you looked at
 ```
 
 ## How it works
@@ -136,30 +138,35 @@ was drawn once, after the last change to the search, and was not used to tune it
 
 | Edit | Functions | Reported as different | "Not enough evidence" | "No difference found" |
 | --- | --- | --- | --- | --- |
-| One planted bug, 46 modules that work on ordinary data | 100 | **71** | 13 | 16 |
-| One planted bug, 17 modules that work on syntax trees, frames and archives | 30 | **13** | 12 | 5 |
-| An edit that cannot change behaviour | 100 | **0** | 15 | 85 |
+| One planted bug, 46 modules that work on ordinary data | 100 | **70** | 14 | 16 |
+| One planted bug, 17 modules that work on syntax trees, frames and archives | 30 | **14** | 12 | 4 |
+| An edit that cannot change behaviour | 100 | **0** | 11 | 89 |
 
 Read the last column of the first row as the honest price: about one planted bug in six got past it. Some of those cannot be
-seen from outside at all, and we did not count how many. When it did find one, the confirmed counterexample took 1.4 seconds
-in the middle case and 2.6 seconds or less in nine of ten (Apple M5 Max, Python 3.14, 2 seconds of search per function).
+seen from outside at all, and we did not count how many. When it did find one, the confirmed counterexample took 1.9 seconds
+in the middle case and 2.8 seconds or less in nine of ten (a busy Apple M5 Max, Python 3.14, 2 seconds of search per function).
 
 ```sh
-python benchmarks/mutants.py --count 100 --seed 202
-python benchmarks/mutants.py --count 30 --seed 202 --population language
-python benchmarks/mutants.py --count 100 --seed 202 --controls
+python benchmarks/mutants.py --count 100 --seed 303
+python benchmarks/mutants.py --count 30 --seed 303 --population language
+python benchmarks/mutants.py --count 100 --seed 303 --controls
 ```
 
 ## Safety
 
 The changed functions really run, so they are fenced in. Writing outside a throw-away folder, starting a process, opening
-a connection or signalling another process is refused inside Python and, separately, by the operating system
-(`sandbox-exec` on macOS, `bwrap` on Linux when it is installed; you are told when neither is there). Refused actions are
-recorded, so a changed side effect shows up as a difference. Files that git ignores, such as `.env`, are not copied and
-cannot end up in a report. Environment variables are not passed on, apart from a short list such as `PATH`.
+a connection or signalling another process is refused inside Python. Refused actions are recorded, so a changed side effect
+shows up as a difference. The operating system adds a second wall where it can: `sandbox-exec` on macOS refuses the same
+four things; `bwrap` on Linux, when it is installed and allowed to work, refuses writing and the network and hides other
+processes, but does not stop a new process from starting. You are told when there is no second wall.
+
+The functions run on a copy. Files that git ignores, such as `.env`, are not in it; in a folder without git, hidden files
+and names like `*.pem` or `id_rsa` are left out. Reading is not blocked, though: code that opens a path such as
+`~/.aws/credentials` can read it, and the value can end up in the report. So look at a report before you share it.
+Environment variables are not passed on, apart from a short list such as `PATH`.
 
 This protects you from ordinary code doing its ordinary job. It is not a jail for hostile code.
-See [SECURITY.md](SECURITY.md).
+[SECURITY.md](SECURITY.md) lists what is copied and who refuses what on each platform.
 
 ## Limits
 

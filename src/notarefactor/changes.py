@@ -11,6 +11,9 @@ import subprocess
 SKIP_FILES = re.compile(r"(^|/)(tests?|testing|docs?|examples?|migrations|node_modules|\.venv|venv)/"
                         r"|(^|/)(test_[^/]*|[^/]*_test|conftest|setup|noxfile|tasks|__main__)\.py$")
 UNPARSED = "cannot be parsed, so it was not tested"
+# Hidden files and folders, and names that usually belong to a key. Python files are code, whatever they are called.
+SECRET = re.compile(r"(^|/)(\.[^/]*(/|$)|[^/]*\.(pem|key|p12|pfx|jks|keystore|kdbx)$"
+                    r"|(id_[^./]*|id_(rsa|dsa|ecdsa|ed25519)[^/]*)(?<!\.py)$)", re.I)
 
 
 class UserError(Exception):
@@ -165,6 +168,7 @@ def fingerprint(fn):
 
 
 def git(args, cwd, env=None):
+    env = dict(env or os.environ, GIT_OPTIONAL_LOCKS="0")  # only look: `git status` would rewrite the index
     done = subprocess.run(["git"] + args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if done.returncode:
         raise UserError("git %s: %s" % (" ".join(args[:3]), done.stderr.decode("utf-8", "replace").strip()))
@@ -198,10 +202,44 @@ def export(root, rev, folder):
     drop_outside_links(folder)
 
 
+def seen_by_git(root):
+    """Tracked files, and new files that are neither ignored nor named like a secret. New Python files
+    always count: changed_files lists them too."""
+    new = git(["ls-files", "-o", "--exclude-standard", "-z"], root).split("\0")
+    return git(["ls-files", "-c", "-z"], root).split("\0") + [
+        n for n in new if n.endswith(".py") or not SECRET.search(n)]
+
+
+def without_git(root):
+    """Every file, except those named like a secret."""
+    for here, dirs, files in os.walk(root):
+        inside = os.path.relpath(here, root)
+        links = [d for d in dirs if os.path.islink(os.path.join(here, d))]
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+        for name in files + links:
+            path = os.path.normpath(os.path.join(inside, name))
+            if not SECRET.search(path.replace(os.sep, "/")):
+                yield path
+
+
+def export_folder(root, folder):
+    """Copy a folder as it is now, without the files that may hold secrets. Git knows best which ones
+    those are. Where it lists nothing (no repository, a package in a virtual environment) names decide."""
+    try:
+        names = [n for n in seen_by_git(root) if n]
+    except (UserError, OSError):  # not a repository, or git is not installed
+        names = []
+    copy_files(root, names or without_git(root), folder)
+
+
 def export_working_tree(root, folder):
     """Copy what git would see: tracked files as they are now, and new files that are not ignored.
     An ignored file (a .env, a local database) stays out, as it does on the other side."""
-    names = git(["ls-files", "-co", "--exclude-standard", "-z"], root).split("\0")
+    copy_files(root, seen_by_git(root), folder)
+
+
+def copy_files(root, names, folder):
+    os.makedirs(folder, exist_ok=True)
     for name in dict.fromkeys(n for n in names if n):
         source, target = os.path.join(root, name), os.path.join(folder, name)
         try:
@@ -227,7 +265,8 @@ def drop_outside_links(folder):
 
 def changed_files(root, base, head):
     """[(old path, new path)] for every Python file that differs."""
-    args = ["diff", "--name-status", "-M", "-z", base] + ([head] if head else []) + ["--", "*.py"]
+    args = ["-c", "diff.autoRefreshIndex=false", "diff", "--name-status", "-M", "-z", base] \
+        + ([head] if head else []) + ["--", "*.py"]
     parts = git(args, root).split("\0")
     out, i = [], 0
     while i < len(parts) and parts[i]:

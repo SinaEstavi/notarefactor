@@ -65,14 +65,17 @@ class Result:
     seconds: float = 0.0
 
 
+def _mac_sandbox(box):
+    quoted = os.path.realpath(box).replace("\\", "\\\\").replace('"', '\\"')
+    return ["sandbox-exec", "-p", "(version 1)(allow default)(deny network*)(deny process-fork)(deny signal)(allow signal (target self))"
+            '(deny file-write*)(allow file-write* (subpath "%s") (literal "/dev/null"))' % quoted]
+
+
 def sandbox_command(command, box):
     """A second wall around the worker, enforced by the operating system when it can be."""
-    if sys.platform == "darwin" and shutil.which("sandbox-exec"):
-        quoted = os.path.realpath(box).replace("\\", "\\\\").replace('"', '\\"')
-        profile = ('(version 1)(allow default)(deny network*)(deny process-fork)(deny signal)(allow signal (target self))'
-                   '(deny file-write*)(allow file-write* (subpath "%s") (literal "/dev/null"))' % quoted)
-        return ["sandbox-exec", "-p", profile] + command
-    if sys.platform.startswith("linux") and _bwrap_works():
+    if sys.platform == "darwin" and _works("sandbox-exec"):
+        return _mac_sandbox(box) + command
+    if sys.platform.startswith("linux") and _works("bwrap"):
         return ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", box, box,
                 "--unshare-net", "--unshare-pid", "--die-with-parent"] + command
     return command
@@ -83,16 +86,19 @@ def sandbox_name():
     return {"sandbox-exec": "sandbox-exec", "bwrap": "bwrap"}.get(sandbox_command([""], "/")[0])
 
 
-_BWRAP = None
+_PROBES = {
+    "sandbox-exec": lambda: _mac_sandbox("/") + ["/usr/bin/true"],
+    "bwrap": lambda: ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--unshare-pid", "true"],
+}
+_WORKING = {}
 
 
-def _bwrap_works():
-    global _BWRAP
-    if _BWRAP is None:
-        _BWRAP = bool(shutil.which("bwrap")) and subprocess.run(
-            ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--unshare-pid", "true"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-    return _BWRAP
+def _works(name):
+    """Whether we may use this sandbox here. Inside another one (a coding agent on macOS, many containers) we may not."""
+    if name not in _WORKING:
+        _WORKING[name] = bool(shutil.which(name)) and subprocess.run(
+            _PROBES[name](), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    return _WORKING[name]
 
 
 class Side:
@@ -200,6 +206,35 @@ class Pair:
 
 
 # ------------------------------------------------------------------ judging two results
+#
+# What one call can tell, by how it ended in the old version (down) and in the new one (across).
+# "blocked": it let the refusal of a side effect through. "missing": it needs a package that is not
+# installed. "no input": the arguments could not be built, or a stand-in object lacked a field.
+#
+#   old \ new     returned   raised     blocked    hang/crash  missing  no input
+#   returned      evidence   differs    differs    differs     lost     nothing
+#   raised        differs    compared   differs    differs     lost     nothing
+#   blocked       differs    effects    effects    differs     lost     nothing
+#   hang/crash    note       note       note       note        nothing  nothing
+#   missing       lost       lost       lost       nothing     nothing  nothing
+#   no input      nothing    nothing    nothing    nothing     nothing  nothing
+#
+# evidence  the only calls that count towards "same", see Search.run
+# compared  a difference unless it is the same error, but never a reason to say "same"
+# effects   a difference unless both tried the same thing; behind the wall nothing was seen
+# note      the old version could not handle this input either (also when it raised one of GARBAGE)
+# lost      one version answered and the other could not be run: never "same", see unanswered().
+#           Two versions that need different packages are lost to each other as well.
+# nothing   nothing was learned, and nothing is held against the change
+
+def unanswered(a, b):
+    """Why one version could not be run on a call that the other one could answer, or None."""
+    for label, r, other in (("new", b, a), ("old", a, b)):
+        if r["k"] == "missing" and (other["k"] in ("ret", "exc") and other.get("x") not in GARBAGE or
+                                    other["k"] == "missing" and r["v"].split(".")[0] != other["v"].split(".")[0]):
+            return "the %s version needs %s, which is not installed" % (label, r["v"])
+    return None
+
 
 def compare(a, b):
     """None when both versions did the same, else (level, kind).
@@ -240,6 +275,8 @@ def compare(a, b):
     if a["x"] == "EffectBlocked":  # our own wall, not something the function decided
         return (1, "effect") if a.get("f") != b.get("f") or kb == "ret" else None
     garbage = a["x"] in GARBAGE
+    if b.get("x") == "EffectBlocked" and a.get("f") != b.get("f"):
+        return (3 if garbage else 2), "effect"
     if kb == "exc" and a["x"] == b["x"]:
         for field, kind in (("m", "argument"), ("f", "effect"), ("files", "files")):
             if a.get(field) != b.get(field):
@@ -565,6 +602,8 @@ class Search:
 
     def judge(self, call, a, b):
         found = compare(a, b)
+        if found == (1, "raises") and b["x"] == "NameError":
+            return found  # a name that does not exist is the fault of the change, not of the input
         if found and found[0] <= 2 and (oddness(found[1], b) == 2 and not self.plausible(call)
                                         or any(values.has_odd_float(v) for v in self.nodes(call))):
             return 3, found[1]
@@ -573,10 +612,15 @@ class Search:
         return found
 
     def rounding(self, call, a, b):
-        """Two floats that differ by less than the noise of adding the inputs in another order."""
+        """Two floats that differ by less than the noise of adding the inputs in another order.
+        Every other kind of number is exact."""
         try:
-            a, b = float(a), float(b)
-        except ValueError:
+            a, b = ast.literal_eval(a[:200]), ast.literal_eval(b[:200])
+        except (ValueError, SyntaxError):
+            return False
+        if {type(a), type(b)} == {int, float}:
+            return a == b  # 10**16 and 1e16
+        if type(a) is not type(b) or type(a) not in (float, complex):
             return False
         numbers = [abs(float(t)) for v in self.nodes(call) for t in re.findall(r"\d+\.?\d*(?:e[-+]?\d+)?", values.src(v))[:200]]
         return abs(a - b) <= 1e-9 * max([1e-300, abs(a)] + numbers)
@@ -609,8 +653,9 @@ class Search:
         for info, place in ((self.info, unit.old), (self.info_new, unit.new)):
             if info.get("own") is False and not place.node.decorator_list:
                 return Result(unit, UNTESTED, why="the module replaces it with something else after defining it")
+        skipped = [i.get("skipped", []) for i in (self.info, self.info_new)]
         best, runs, returned, missing, blocked = {}, 0, 0, collections.Counter(), collections.Counter()
-        errors = collections.Counter()
+        errors, lost = collections.Counter(), collections.Counter()
         self.queue.extend(self.seeds())
         takes_input = self.info["kind"] != "function" or any(True for _ in self.params())
         extra, ruled_out, ranked = None, set(), []
@@ -628,13 +673,14 @@ class Search:
                     batch.append(call)
             for call, (a, b) in zip(batch, self.pair.run(unit, [self.wire(c) for c in batch]) if batch else ()):
                 runs += 1
-                returned += a["k"] == "ret"
-                self.setup_failures += a["k"] == "setup"
-                missing.update([a["v"]] if a["k"] == "missing" else [])
-                blocked.update("%s %s" % tuple(e) for e in a.get("f", ())[:1])
-                errors.update([a["v"][:120]] if a["k"] == "exc" and a["x"] != "EffectBlocked" else [])
+                returned += a["k"] == b["k"] == "ret"
+                self.setup_failures += "setup" in (a["k"], b["k"])
+                lost.update(filter(None, [unanswered(a, b)]))
                 self.learn(call, (a, b))
                 for r in (a, b):
+                    missing.update([r["v"]] if r["k"] == "missing" else [])
+                    blocked.update("%s %s" % tuple(e) for e in r.get("f", ())[:1])
+                    errors.update([r["v"][:120]] if r["k"] in ("exc", "hang", "crash") and r.get("x") != "EffectBlocked" else [])
                     if r["k"] == "gap":
                         self.fill(*r["need"])
                 found = self.judge(call, a, b)
@@ -668,7 +714,7 @@ class Search:
                     example = self.confirm(self.shrink(cases[0][3], found), found)
                     if example:
                         result.notes.append(example)
-            tried_enough = returned >= 20 or returned == runs
+            tried_enough = returned >= 20 or 0 < returned == runs
             reached = result.total == 0 or result.hit * 2 >= result.total
             if missing and returned < 20:
                 result.verdict, result.why = UNTESTED, "needs %s, which is not installed" % missing.most_common(1)[0][0]
@@ -676,9 +722,16 @@ class Search:
                 result.verdict, result.why = UNTESTED, "could not build a %s to call it on" % self.info.get("cls", "value")
             elif self.chance:
                 result.verdict, result.why = WEAK, "its result depends on chance or on the clock"
+            elif skipped[0] != skipped[1]:
+                result.verdict, result.why = WEAK, "the old version is wrapped by %s and the new one by %s, and what is not " \
+                    "installed was left out" % tuple(", ".join(s) or "nothing" for s in skipped)
+            elif lost:
+                result.verdict = WEAK
+                result.why = "%s, on %d of %d calls" % (lost.most_common(1)[0][0], sum(lost.values()), runs)
             elif not tried_enough or not reached:
                 result.verdict = WEAK
-                result.why = "only %d of %d calls returned" % (returned, runs) if not tried_enough else \
+                result.why = "no call was compared" if not runs else \
+                    "only %d of %d calls returned in both versions" % (returned, runs) if not tried_enough else \
                     "only %d of %d branches reached" % (result.hit, result.total)
                 if blocked:
                     result.why += "; it wants to %s" % blocked.most_common(1)[0][0]
@@ -785,10 +838,10 @@ class Search:
             finally:
                 pair.close()
 
-        with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            other = pool.submit(once, 0, other=True)
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            other, today = pool.submit(once, 0, other=True), pool.submit(once, 0, now=time.time())
             rounds = list(pool.map(once, (0, 1, 2)))
-            other = other.result()
+            other, today = other.result(), today.result()
         if None in rounds or any(self.judge(call, a, b) != found for a, b in rounds):
             self.shaky = self.shaky or found[0] <= 2
             return None
@@ -806,6 +859,11 @@ class Search:
                     or steady(plain[0]["t"], other[0]["t"], plain[1]["t"]):
                 self.chance = True
                 return None
+        if found[0] <= 2 and (today is None or compare(*today) is None):
+            # They agree once the pretended clock shows the real time: one of them reads a clock
+            # that cannot be replaced (the time stamp of a file, a clock inside a C library).
+            self.chance = True
+            return None
         if kind == "later":
             me = self.unit.old.qual.rsplit(".", 1)[-1]
             alone = once(0, skip=True, prep=[s for s in self.wire(call).get("prep", ()) if s["m"] != me])

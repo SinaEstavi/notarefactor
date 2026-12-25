@@ -171,6 +171,7 @@ class Probe(ast.NodeTransformer):
 # ---------------------------------------------------------------- missing packages
 
 MISSING_USED = []
+SKIPPED = {}  # what a decorator from a missing package was put on -> the names of those decorators
 CALLING = False
 
 
@@ -203,6 +204,7 @@ class Missing:
     def __call__(self, *args, **kwargs):
         name = self._touch()
         if len(args) == 1 and not kwargs and isinstance(args[0], (types.FunctionType, type)):
+            SKIPPED.setdefault(id(args[0]), []).append(name)
             return args[0]
         return Missing(name + "()")
 
@@ -457,6 +459,7 @@ NOW = 1735689600.0  # 2025-01-01T00:00:00Z
 
 class _Clock:
     """Time only moves when the code looks at it or waits, by the same amount in both versions."""
+    start = NOW
     ticks = 0
     step = 1e-6
     waited = 0.0
@@ -464,7 +467,7 @@ class _Clock:
     @classmethod
     def now(cls):
         cls.ticks += 1
-        return NOW + cls.waited + cls.ticks * cls.step
+        return cls.start + cls.waited + cls.ticks * cls.step
 
     @classmethod
     def wait(cls, seconds):
@@ -482,11 +485,21 @@ class _NoWait(selectors.DefaultSelector):
 
 
 def freeze():
+    """Everything that reads the clock reads ours, so date.today() and time.strftime("%F") agree."""
     time.time = _Clock.now
     time.time_ns = lambda: int(_Clock.now() * 1e9)
-    time.monotonic = time.perf_counter = time.process_time = _Clock.now
-    time.monotonic_ns = time.perf_counter_ns = time.process_time_ns = time.time_ns
+    time.monotonic = time.perf_counter = time.process_time = time.thread_time = _Clock.now
+    time.monotonic_ns = time.perf_counter_ns = time.process_time_ns = time.thread_time_ns = time.time_ns
+    time.clock_gettime, time.clock_gettime_ns = lambda _id, /: _Clock.now(), lambda _id, /: time.time_ns()
     time.sleep = _Clock.wait
+
+    def at_our_time(real):
+        return lambda seconds=None, /: real(_Clock.now() if seconds is None else seconds)
+
+    real_asctime, real_strftime = time.asctime, time.strftime
+    time.localtime, time.gmtime, time.ctime = map(at_our_time, (time.localtime, time.gmtime, time.ctime))
+    time.asctime = lambda *when: real_asctime(*when or (time.localtime(),))
+    time.strftime = lambda form, /, *when: real_strftime(form, *when or (time.localtime(),))
     os.getpid = lambda: 4242
     os.urandom = random._urandom = lambda n: bytes(random.getrandbits(8) for _ in range(n))
     uuid.uuid4 = lambda: uuid.UUID(int=random.getrandbits(128), version=4)
@@ -506,22 +519,22 @@ def freeze():
 
         @classmethod
         def now(cls, tz=None):
-            return real_datetime.fromtimestamp(NOW, tz) if tz else real_datetime(2025, 1, 1)
+            return real_datetime.fromtimestamp(_Clock.now(), tz)
 
         @classmethod
         def utcnow(cls):
-            return real_datetime(2025, 1, 1)
+            return real_datetime.fromtimestamp(_Clock.now(), datetime.timezone.utc).replace(tzinfo=None)
 
         @classmethod
         def today(cls):
-            return real_datetime(2025, 1, 1)
+            return real_datetime.fromtimestamp(_Clock.now())
 
     class FrozenDate(real_date, metaclass=_Meta):
         _real = real_date
 
         @classmethod
         def today(cls):
-            return real_date(2025, 1, 1)
+            return real_date.fromtimestamp(_Clock.now())
 
     for frozen, real in ((FrozenDatetime, real_datetime), (FrozenDate, real_date)):
         frozen.__name__ = frozen.__qualname__ = real.__name__
@@ -532,13 +545,16 @@ def freeze():
 # --------------------------------------------------------------- describing a result
 
 ROOTS = []
-_ADDRESS = re.compile(r"0x[0-9a-fA-F]{6,}")
+# The text Python gives an object that has none of its own: <Cart object at 0x104c3d940>, <function <lambda> at 0x...>.
+# Only there is a hexadecimal number an address. Anywhere else it is a colour, a mask or an id.
+_OBJECT = re.compile(r"<[^<>]*(?:<[^<>]*>[^<>]*)*>")
+_ADDRESS = re.compile(r"(?<= at )0x[0-9a-fA-F]+")
 
 
 def _scrub(text):
     for root in ROOTS:
         text = text.replace(root, "<project>")
-    return _ADDRESS.sub("0x...", text)
+    return _OBJECT.sub(lambda m: _ADDRESS.sub("0x...", m.group()), text) if " at 0x" in text else text
 
 
 class _Budget:
@@ -960,6 +976,17 @@ def module_file(module):
     return os.path.realpath(getattr(module, "__file__", None) or module.__spec__.origin)
 
 
+def skipped(obj):
+    """The decorators around it that were left out because their package is not installed."""
+    out, seen = [], set()
+    while obj is not None and id(obj) not in seen:
+        seen.add(id(obj))
+        out += SKIPPED.get(id(obj), [])
+        inner = [getattr(obj, n, None) for n in ("__func__", "fget", "__wrapped__")] if not isinstance(obj, type) else []
+        obj = next((o for o in inner if o is not None), None)
+    return out
+
+
 def describe(module, qual):
     """Find ``Class.method`` or ``function`` and say how to call it."""
     owner, obj, raw = None, module, None
@@ -968,7 +995,7 @@ def describe(module, qual):
         obj = getattr(obj, part)
     if isinstance(obj, Missing):
         return {"error": "wrapped by a package that is not installed"}
-    info = {"kind": "function", "params": []}
+    info = {"kind": "function", "params": [], "skipped": skipped(raw) + skipped(owner)}
     if isinstance(owner, type):
         if isinstance(raw, (staticmethod, classmethod)):
             info["kind"] = "function"
@@ -1132,6 +1159,7 @@ def run_call(call, limit):
     other = call.get("other")  # another roll of the dice, to see whether the result depends on it
     random.seed(1 if other else 0)
     _Clock.ticks, _Clock.waited, _Clock.step = 0, 0.0, 7e-3 if other else 1e-6
+    _Clock.start = call.get("now", NOW)
     out, err = io.StringIO(), io.StringIO()
     res = {}
     try:
@@ -1214,8 +1242,10 @@ def run_call(call, limit):
         res["f"] = [list(e) for e in EFFECTS[:20]]
     if TOUCHED:
         _inside = True
-        res["files"] = files_left()
+        left = files_left()
         _inside = False
+        if left:  # a temporary file that is gone again changed nothing
+            res["files"] = left
         clear_box()
     res["c"] = sorted(HITS)
     res["p"] = [p for p in PAIRS if all(not isinstance(x, bytes) for x in p)]

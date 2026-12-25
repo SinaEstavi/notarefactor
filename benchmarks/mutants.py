@@ -162,26 +162,26 @@ def replaced(source, fn, new):
 
 def trial(job):
     name, path, source, qual, fn, edited, what, options = job
-    folder = tempfile.mkdtemp(prefix="mutant-")
-    file = name.replace(".", "_") + "_copy.py"
-    for side, text in (("old", source.text.decode()), ("new", replaced(source, fn, edited))):
-        os.makedirs(os.path.join(folder, side))
-        with open(os.path.join(folder, side, file), "w") as f:
-            f.write(text)
-    old_root, new_root = os.path.join(folder, "old"), os.path.join(folder, "new")
-    units, _ = changes.plan(old_root, new_root, [(file, file)], [qual])
-    units = [u for u in units if u.name == qual]
-    if not units:
-        return None
-    units[0].same_code = False
-    start = time.monotonic()
-    result = engine.check(old_root, new_root, units, options)[0]
-    return {"module": name, "function": qual, "edit": what, "verdict": result.verdict, "runs": result.runs,
-            "seconds": round(time.monotonic() - start, 2), "why": result.why,
-            "example": result.example.call if result.example else None,
-            "before": result.example.before if result.example else None,
-            "after": result.example.after if result.example else None,
-            "diff": ast.unparse(edited)[:3000] if result.verdict != engine.DIFFERENT else None}
+    with tempfile.TemporaryDirectory(prefix="mutant-") as folder:
+        file = name.replace(".", "_") + "_copy.py"
+        for side, text in (("old", source.text.decode()), ("new", replaced(source, fn, edited))):
+            os.makedirs(os.path.join(folder, side))
+            with open(os.path.join(folder, side, file), "w") as f:
+                f.write(text)
+        old_root, new_root = os.path.join(folder, "old"), os.path.join(folder, "new")
+        units, _ = changes.plan(old_root, new_root, [(file, file)], [qual])
+        units = [u for u in units if u.name == qual]
+        if not units:
+            return None
+        units[0].same_code = False
+        start = time.monotonic()
+        result = engine.check(old_root, new_root, units, options)[0]
+        return {"module": name, "function": qual, "edit": what, "verdict": result.verdict, "runs": result.runs,
+                "seconds": round(time.monotonic() - start, 2), "why": result.why,
+                "example": result.example.call if result.example else None,
+                "before": result.example.before if result.example else None,
+                "after": result.example.after if result.example else None,
+                "diff": ast.unparse(edited)[:3000] if result.verdict != engine.DIFFERENT else None}
 
 
 def main():

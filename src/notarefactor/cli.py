@@ -26,6 +26,17 @@ exit codes:
 """
 
 
+def budget(kind):
+    """An argument type: a number of at least 1. With less, nothing runs and nothing can be said."""
+    def read(text):
+        value = kind(text)
+        if not value >= 1:  # written this way round, "nan" is refused as well
+            raise argparse.ArgumentTypeError("must be 1 or more, not %s" % text)
+        return value
+    read.__name__ = kind.__name__
+    return read
+
+
 def parser():
     p = argparse.ArgumentParser(
         prog="notarefactor", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EPILOG,
@@ -36,8 +47,8 @@ def parser():
                    help="only this function, method or file (repeatable, * allowed)")
     p.add_argument("--all", action="append", default=[], metavar="FILE",
                    help="test every function in FILE, changed or not (for comparing two environments)")
-    p.add_argument("--runs", type=int, default=2000, help="inputs per function (default 2000)")
-    p.add_argument("--seconds", type=float, default=6, help="time limit per function (default 6)")
+    p.add_argument("--runs", type=budget(int), default=2000, help="inputs per function (default 2000)")
+    p.add_argument("--seconds", type=budget(float), default=6, help="time limit per function (default 6)")
     p.add_argument("--seed", type=int, default=0, help="change it to explore other inputs")
     p.add_argument("--jobs", type=int, default=0, help="modules tested at the same time")
     p.add_argument("--python", help="interpreter that can import the project (default: its virtualenv)")
@@ -46,7 +57,8 @@ def parser():
     out = p.add_mutually_exclusive_group()
     out.add_argument("--json", action="store_true", help="machine-readable result")
     out.add_argument("--markdown", action="store_true", help="a block for a pull request")
-    p.add_argument("--write-tests", metavar="FILE", help="save the counterexamples as pytest tests")
+    p.add_argument("--write-tests", metavar="FILE", help="save the counterexamples as pytest tests in a new file")
+    p.add_argument("--overwrite", action="store_true", help="let --write-tests replace a file that exists")
     p.add_argument("--strict", action="store_true", help="also exit 1 for internal changes and unsettled functions")
     p.add_argument("--no-sandbox", action="store_true",
                    help="do not use the operating system's sandbox (leaves only the checks inside Python)")
@@ -62,6 +74,38 @@ def find_python(root):
             if folder and os.path.exists(os.path.join(folder, name)):
                 return os.path.join(folder, name)
     return sys.executable
+
+
+def interpreter(name):
+    """The absolute path of an interpreter. Workers start in a folder of their own, where a relative path
+    leads nowhere. Links are kept: a virtual environment is recognised by the path it is started with."""
+    path = shutil.which(name)
+    if not path:
+        raise changes.UserError("no interpreter called %r" % name)
+    return os.path.abspath(path)
+
+
+def check_target(args):
+    """Refuse a test file that cannot be written before the long run, not after it."""
+    path = args.write_tests
+    if os.path.lexists(path) and (os.path.isdir(path) or not args.overwrite):
+        raise changes.UserError("%s exists already. Name another file, or add --overwrite to replace it." % path)
+    if not os.path.isdir(os.path.dirname(os.path.abspath(path))):
+        raise changes.UserError("cannot write %s: its folder does not exist" % path)
+
+
+def write_tests(path, text, overwrite):
+    """Save the tests and return whether that went well. The report is shown either way."""
+    if not text:
+        print("notarefactor: no test to save, so %s was not written." % path, file=sys.stderr)
+        return True
+    try:
+        with open(path, "w" if overwrite else "x", encoding="utf-8") as f:
+            f.write(text)
+    except OSError as e:
+        print("notarefactor: the tests were not saved: %s" % e, file=sys.stderr)
+        return False
+    return True
 
 
 def two_files(args, folder):
@@ -84,9 +128,11 @@ def two_files(args, folder):
     return roots[0], roots[1], [(target, target)], only, "%s against %s" % (args.head, args.base)
 
 
-def two_folders(args):
-    """old/ new/: every Python file that exists in both and differs."""
-    roots, files = [os.path.realpath(args.base), os.path.realpath(args.head)], []
+def two_folders(args, folder):
+    """old/ new/: every Python file that exists in both and differs. Works on copies, see export_folder."""
+    roots, files = [os.path.join(folder, label, "project") for label in "ab"], []
+    for source, root in zip((args.base, args.head), roots):
+        changes.export_folder(os.path.realpath(source), root)
     for folder, dirs, names in os.walk(roots[1]):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
         for name in sorted(names):
@@ -99,6 +145,17 @@ def two_folders(args):
     return roots[0], roots[1], files, args.only, "%s against %s" % (args.head, args.base)
 
 
+def named_files(args, root, snapshot):
+    """The --all files, as paths inside the repository."""
+    files = []
+    for name in args.all:
+        path = os.path.relpath(os.path.realpath(name), os.path.realpath(root))
+        if not os.path.isfile(os.path.join(snapshot, path)):
+            raise changes.UserError("%s: no such file in this version of the repository, or git ignores it" % name)
+        files.append((path, path))
+    return files
+
+
 def from_git(args, folder):
     root = changes.git(["rev-parse", "--show-toplevel"], os.getcwd()).strip()
     base, head, said = args.base, args.head, None
@@ -107,9 +164,10 @@ def from_git(args, folder):
         head = head or "HEAD"
         if dots == "...":
             base = changes.git(["merge-base", base or "HEAD", head], root).strip()
+    old_root, new_root = (os.path.join(folder, label, os.path.basename(root)) for label in "ab")
     if args.all and not base:
-        files = [(os.path.relpath(os.path.realpath(f), os.path.realpath(root)),) * 2 for f in args.all]
-        return root, root, files, args.only, "the same code in two environments", root
+        changes.export_working_tree(root, new_root)
+        return new_root, new_root, named_files(args, root, new_root), args.only, "the same code in two environments", root
     if not base:
         base, said = changes.choose_base(root)
     for rev in filter(None, (base, head)):
@@ -117,7 +175,6 @@ def from_git(args, folder):
             changes.git(["rev-parse", "--verify", "--quiet", rev + "^{commit}"], root)
         except changes.UserError:
             raise changes.UserError("no commit, branch, tag or file called %r" % rev)
-    old_root, new_root = (os.path.join(folder, label, os.path.basename(root)) for label in "ab")
     os.makedirs(old_root), os.makedirs(new_root)
     changes.export(root, base, old_root)
     if head:
@@ -125,26 +182,29 @@ def from_git(args, folder):
     else:
         changes.export_working_tree(root, new_root)
     if args.all:
-        files = [(os.path.relpath(os.path.realpath(f), os.path.realpath(root)),) * 2 for f in args.all]
+        files = named_files(args, root, new_root)
     else:
         files = changes.changed_files(root, base, head)
     return old_root, new_root, files, args.only, said or "%s against %s" % (head or "the working tree", base), root
 
 
 def run(args):
+    if args.write_tests:
+        check_target(args)
     folder = os.path.realpath(tempfile.mkdtemp(prefix="notarefactor-"))
     try:
         if args.base and args.head and args.base.partition(":")[0].endswith(".py"):
             old_root, new_root, files, only, against = two_files(args, folder)
             root = os.getcwd()
         elif args.base and args.head and os.path.isdir(args.base) and os.path.isdir(args.head):
-            old_root, new_root, files, only, against = two_folders(args)
+            old_root, new_root, files, only, against = two_folders(args, folder)
             root = os.getcwd()
         else:
             old_root, new_root, files, only, against, root = from_git(args, folder)
-        python = args.python or find_python(root)
+        old_python, new_python = (interpreter(p or args.python or find_python(root))
+                                  for p in (args.old_python, args.new_python))
         options = engine.Options(runs=args.runs, seconds=args.seconds, seed=args.seed, jobs=args.jobs,
-                                 old_python=args.old_python or python, new_python=args.new_python or python,
+                                 old_python=old_python, new_python=new_python,
                                  sandbox=not args.no_sandbox)
         units, notes = changes.plan(old_root, new_root, files, only, everything=bool(args.all))
         loud = not (args.json or args.markdown) and sys.stderr.isatty()
@@ -162,11 +222,11 @@ def run(args):
         results = engine.check(old_root, new_root, units, options, progress if loud else None)
         if loud and done:
             sys.stderr.write("\r\033[K")
+        saved = True
         if args.write_tests:
             text = report.tests(results, lambda pieces: engine.try_tests(old_root, new_root, results, pieces, options))
-            with open(args.write_tests, "w", encoding="utf-8") as f:
-                f.write(text)
-        return results, notes, against, wall
+            saved = write_tests(args.write_tests, text, args.overwrite)
+        return results, notes, against, wall, saved
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
@@ -183,7 +243,7 @@ def exit_code(results, strict=False):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
-        results, notes, against, wall = run(args)
+        results, notes, against, wall, saved = run(args)
     except changes.UserError as e:
         print("notarefactor: %s" % e, file=sys.stderr)
         return 2
@@ -196,5 +256,7 @@ def main(argv=None):
     else:
         print("Comparing %s.\n" % against)
         print(report.text(results, notes, report.wants_color(sys.stdout)))
+    if not saved:
+        return 2
     code = exit_code(results, args.strict)
     return 2 if code == 0 and any(changes.UNPARSED in n for n in notes) else code

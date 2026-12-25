@@ -221,7 +221,7 @@ class NotFooled(Case):
             os.makedirs(os.path.join(self.dir, side))
             os.rename(os.path.join(self.dir, side + ".py"), os.path.join(self.dir, side, "new.py"))
             results = self.run_generated(os.path.join(self.dir, "t.py"), os.path.join(self.dir, side))
-            self.assertEqual({n: r.split()[0] for n, r in results.items()}, {"test_stamp": expected, "test_words": expected})
+            self.assertEqual({n: r.split()[0] for n, r in results.items()}, {"test_new_stamp": expected, "test_new_words": expected})
 
 
 class Repository(Case):
