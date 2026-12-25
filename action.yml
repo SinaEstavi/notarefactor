@@ -18,9 +18,9 @@ runs:
         work=$(mktemp -d "${RUNNER_TEMP:?}/notarefactor.XXXXXXXX")
         trap 'rm -rf "$work"' EXIT
         export TMPDIR="$work" PYTHONDONTWRITEBYTECODE=1
-        read -ra args <<< "$MORE"
+        read -rd '' -a args <<< "$MORE" || true
         for arg in "${args[@]}"; do
-          if [[ $arg == --w* ]]; then echo "The action cannot write tests."; exit 2; fi
+          if [[ $arg == --w* ]]; then echo "::error title=notarefactor::The action writes nothing into your checkout, so it cannot take --write-tests."; exit 2; fi
         done
         code=0
         PYTHONPATH="$PYTHONPATH_TOOL" python3 -m notarefactor "$BASE...HEAD" --python "$PROJECT_PYTHON" \

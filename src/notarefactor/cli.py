@@ -18,15 +18,6 @@ examples:
   notarefactor --new-python .venv-new/bin/python --all src/billing.py
                                      same code, two environments (a dependency or Python upgrade)
 
-copies:
-  Two files copy only those files. Git copies tracked files and, in a working
-  tree, unignored new files except hidden or key-like names (new .py files count).
-  Two folders use the working tree rule. Outside git, without git, or with
-  --ignored for a wholly ignored folder, hidden and key-like names stay out.
-  Regular files keep the executable bit. Wholly ignored folders need --ignored
-  or the command exits 2. The action fails on any nonzero exit or empty report.
-  Reports go to the job summary. Use continue-on-error: true for reports only.
-
 exit codes:
   0  no difference found in the functions that could be tested
   1  at least one function behaves differently
@@ -56,7 +47,7 @@ def parser():
                    help="only this function, method or file (repeatable, * allowed)")
     p.add_argument("--all", action="append", default=[], metavar="FILE",
                    help="test every function in FILE, changed or not (for comparing two environments)")
-    p.add_argument("--ignored", action="store_true", help="allow a wholly git-ignored folder (may contain private files)")
+    p.add_argument("--ignored", action="store_true", help="also compare a folder that git ignores as a whole (it may hold private files)")
     p.add_argument("--runs", type=budget(int), default=2000, help="inputs per function (default 2000)")
     p.add_argument("--seconds", type=budget(float), default=6, help="time limit per function (default 6)")
     p.add_argument("--seed", type=int, default=0, help="change it to explore other inputs")

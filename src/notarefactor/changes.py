@@ -35,7 +35,7 @@ class Place:
 class Unit:
     old: Place
     new: Place
-    reason: str = "changed"   # changed | moved | uses NAME | calls NAME
+    reason: str = "changed"   # changed | moved | now inherited | class decorator | uses NAME | calls NAME
     same_code: bool = False
 
     @property
@@ -225,7 +225,8 @@ def without_git(root):
 
 
 def export_folder(root, folder, ignored=False):
-    """Use name filters only outside git or with consent for an ignored folder."""
+    """Copy a folder as it is now, without the files that may hold secrets. Inside a repository git knows
+    which ones those are. Outside, or with consent for a folder that git ignores as a whole, names decide."""
     try:
         git(["rev-parse", "--show-toplevel"], root)
     except FileNotFoundError:
@@ -238,7 +239,7 @@ def export_folder(root, folder, ignored=False):
         names = [n for n in seen_by_git(root) if n]
         if not names and git(["ls-files", "-oi", "--exclude-standard", "-z"], root):
             if not ignored:
-                raise UserError("git ignores the files in %s, which may be private, so use --ignored to include them." % root)
+                raise UserError("git ignores everything in %s, so it may be private. Add --ignored to compare it anyway." % root)
             names = without_git(root)
     copy_files(root, names, folder)
 
@@ -367,12 +368,12 @@ def plan(old_root, new_root, files, only=(), everything=False):
             a, b = old.functions[q], new.functions[q]
             owner = q.rpartition(".")[0]
             before, after = (s.decorators.get(owner, []) for s in (old, new))
-            if list(map(dump, before)) != list(map(dump, after)) or any(uses(d, changed) for d in after):
-                units.append(Unit(place(old_root, old, q), place(new_root, new, q), "class decorator"))
-                touched.add(q)
-            elif everything or dump(a) != dump(b):
+            wrapped = list(map(dump, before)) != list(map(dump, after)) or any(uses(d, changed) for d in after)
+            if everything or wrapped or dump(a) != dump(b):
                 unit = Unit(place(old_root, old, q), place(new_root, new, q))
-                unit.same_code = not everything and fingerprint(a) == fingerprint(b)
+                if wrapped and dump(a) == dump(b):
+                    unit.reason = "class decorator"
+                unit.same_code = not (everything or wrapped) and fingerprint(a) == fingerprint(b)
                 units.append(unit)
                 if not unit.same_code:
                     touched.add(q)

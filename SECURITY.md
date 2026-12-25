@@ -15,19 +15,20 @@ notarefactor imports your changed modules and calls their functions. Treat it li
 
 ## What is copied
 
-- **Commits** copy tracked files, even a tracked `.env`. Working trees and `--all` also include unignored new
-  files unless hidden or named like a key. Unignored new Python files always count.
-- **Two folders** follow the working tree rule. If git ignores all files in a folder, exit 2 prevents copying
-  possibly private data. With `--ignored` for that folder, outside a repository or without git, only names decide.
-  The copy skips `__pycache__` directories, hidden paths (any component starting with a dot),
-  `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
-  `*.kdbx`, and names like `id_rsa` or `id_work`. A password in a file with another name is copied.
+- **Commits and branches**: every tracked file, also a tracked `.env`.
+- **The working tree and `--all`**: tracked files, and new files that git does not ignore. New files are left out as well when
+  they are hidden or named like a key (see below), unless they are Python files.
+- **Two folders inside a repository**: the same rule. When git ignores everything in a folder, it may be private: the command
+  stops with exit code 2, unless you add `--ignored`.
+- **Two folders outside a repository**, without git installed, or with `--ignored`: only names decide. Everything is copied
+  except `__pycache__`, hidden files and folders (`.env`, `.netrc`, `.aws`, `.ssh` and every other name that starts with a dot),
+  `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, and names like `id_rsa` or `id_work`. A password in a file
+  with another name is copied.
 - **Two files**: these two files only.
 - Regular files keep their executable bit (755 or 644). Links that lead out of the copy are removed.
 
-The GitHub action keeps temporary files under `$RUNNER_TEMP` and removes its directory on exit. It refuses
-`--write-tests`. Every nonzero exit or empty report fails the step. Reports still go to the job summary.
-Set `continue-on-error: true` for a report only.
+The GitHub action keeps its files in a folder of its own under `$RUNNER_TEMP`, removes it at the end, and writes nothing into
+your checkout.
 
 ## Who refuses what
 
