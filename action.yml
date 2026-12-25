@@ -1,0 +1,26 @@
+name: notarefactor
+description: Find an input where the changed Python functions behave differently from the base branch.
+branding: { icon: shuffle, color: red }
+inputs:
+  base: { description: "Commit or branch to compare with", default: "origin/${{ github.base_ref || github.event.repository.default_branch }}" }
+  python: { description: "Interpreter that can import your project", default: python }
+  args: { description: "More command-line arguments", default: "" }
+  fail: { description: "Fail the job when behaviour changed", default: "false" }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BASE: ${{ inputs.base }}
+        PROJECT_PYTHON: ${{ inputs.python }}
+        MORE: ${{ inputs.args }}
+        FAIL: ${{ inputs.fail }}
+        PYTHONPATH_TOOL: ${{ github.action_path }}/src
+      run: |
+        code=0
+        # shellcheck disable=SC2086
+        PYTHONPATH="$PYTHONPATH_TOOL" python3 -m notarefactor "$BASE...HEAD" --python "$(command -v "$PROJECT_PYTHON")" \
+          --markdown $MORE > notarefactor.md || code=$?
+        cat notarefactor.md >> "$GITHUB_STEP_SUMMARY"
+        cat notarefactor.md
+        if [ "$code" = 1 ] && [ "$FAIL" = true ]; then exit 1; fi

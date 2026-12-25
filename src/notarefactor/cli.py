@@ -1,0 +1,200 @@
+"""Command line."""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+from . import __version__, changes, engine, report
+
+EPILOG = """\
+examples:
+  notarefactor                       uncommitted changes, or this branch against main
+  notarefactor main                  the working tree against main
+  notarefactor v1.2 v1.3             two commits, tags or branches
+  notarefactor old.py new.py         two files
+  notarefactor old/ new/             two folders, such as two versions of a package
+  notarefactor --new-python .venv-new/bin/python --all src/billing.py
+                                     same code, two environments (a dependency or Python upgrade)
+
+exit codes:
+  0  no difference found in the functions that could be tested
+  1  at least one function behaves differently
+  2  nothing could be settled, a changed file cannot be parsed, or the command was wrong
+  (--strict: 1 as well when any function could not be settled)
+"""
+
+
+def parser():
+    p = argparse.ArgumentParser(
+        prog="notarefactor", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=EPILOG,
+        description="Find an input where your changed Python functions behave differently from the old ones.")
+    p.add_argument("base", nargs="?", help="commit, branch or tag to compare with, or the old file")
+    p.add_argument("head", nargs="?", help="newer commit, or the new file (default: the working tree)")
+    p.add_argument("--only", action="append", default=[], metavar="NAME",
+                   help="only this function, method or file (repeatable, * allowed)")
+    p.add_argument("--all", action="append", default=[], metavar="FILE",
+                   help="test every function in FILE, changed or not (for comparing two environments)")
+    p.add_argument("--runs", type=int, default=2000, help="inputs per function (default 2000)")
+    p.add_argument("--seconds", type=float, default=6, help="time limit per function (default 6)")
+    p.add_argument("--seed", type=int, default=0, help="change it to explore other inputs")
+    p.add_argument("--jobs", type=int, default=0, help="modules tested at the same time")
+    p.add_argument("--python", help="interpreter that can import the project (default: its virtualenv)")
+    p.add_argument("--old-python", help="interpreter for the old side only")
+    p.add_argument("--new-python", help="interpreter for the new side only")
+    out = p.add_mutually_exclusive_group()
+    out.add_argument("--json", action="store_true", help="machine-readable result")
+    out.add_argument("--markdown", action="store_true", help="a block for a pull request")
+    p.add_argument("--write-tests", metavar="FILE", help="save the counterexamples as pytest tests")
+    p.add_argument("--strict", action="store_true", help="also exit 1 for internal changes and unsettled functions")
+    p.add_argument("--no-sandbox", action="store_true",
+                   help="do not use the operating system's sandbox (leaves only the checks inside Python)")
+    p.add_argument("--version", action="version", version="notarefactor " + __version__)
+    return p
+
+
+def find_python(root):
+    """The interpreter that has the project's packages."""
+    names = ("Scripts/python.exe",) if os.name == "nt" else ("bin/python",)
+    for folder in (os.environ.get("VIRTUAL_ENV"), os.path.join(root, ".venv"), os.path.join(root, "venv")):
+        for name in names:
+            if folder and os.path.exists(os.path.join(folder, name)):
+                return os.path.join(folder, name)
+    return sys.executable
+
+
+def two_files(args, folder):
+    """old.py new.py: put both in folders of their own under the same name."""
+    paths, only = [], list(args.only)
+    for side in (args.base, args.head):
+        path, _, name = side.partition(":")
+        if name and name not in only:
+            only.append(name)
+        if not os.path.isfile(path):
+            raise changes.UserError("no such file: %s" % path)
+        paths.append(os.path.abspath(path))
+    roots = []
+    target = os.path.basename(paths[1])
+    for label, path in zip("ab", paths):
+        root = os.path.join(folder, label, "project")  # code that looks at its own path must see the same name
+        os.makedirs(root)
+        shutil.copy(path, os.path.join(root, target))
+        roots.append(root)
+    return roots[0], roots[1], [(target, target)], only, "%s against %s" % (args.head, args.base)
+
+
+def two_folders(args):
+    """old/ new/: every Python file that exists in both and differs."""
+    roots, files = [os.path.realpath(args.base), os.path.realpath(args.head)], []
+    for folder, dirs, names in os.walk(roots[1]):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
+        for name in sorted(names):
+            path = os.path.relpath(os.path.join(folder, name), roots[1])
+            twin = os.path.join(roots[0], path)
+            if name.endswith(".py") and os.path.isfile(twin):
+                with open(twin, "rb") as a, open(os.path.join(roots[1], path), "rb") as b:
+                    if a.read() != b.read():
+                        files.append((path, path))
+    return roots[0], roots[1], files, args.only, "%s against %s" % (args.head, args.base)
+
+
+def from_git(args, folder):
+    root = changes.git(["rev-parse", "--show-toplevel"], os.getcwd()).strip()
+    base, head, said = args.base, args.head, None
+    if base and not head and ".." in base:
+        base, dots, head = base.partition("..." if "..." in base else "..")
+        head = head or "HEAD"
+        if dots == "...":
+            base = changes.git(["merge-base", base or "HEAD", head], root).strip()
+    if args.all and not base:
+        files = [(os.path.relpath(os.path.realpath(f), os.path.realpath(root)),) * 2 for f in args.all]
+        return root, root, files, args.only, "the same code in two environments", root
+    if not base:
+        base, said = changes.choose_base(root)
+    for rev in filter(None, (base, head)):
+        try:
+            changes.git(["rev-parse", "--verify", "--quiet", rev + "^{commit}"], root)
+        except changes.UserError:
+            raise changes.UserError("no commit, branch, tag or file called %r" % rev)
+    old_root, new_root = (os.path.join(folder, label, os.path.basename(root)) for label in "ab")
+    os.makedirs(old_root), os.makedirs(new_root)
+    changes.export(root, base, old_root)
+    if head:
+        changes.export(root, head, new_root)
+    else:
+        changes.export_working_tree(root, new_root)
+    if args.all:
+        files = [(os.path.relpath(os.path.realpath(f), os.path.realpath(root)),) * 2 for f in args.all]
+    else:
+        files = changes.changed_files(root, base, head)
+    return old_root, new_root, files, args.only, said or "%s against %s" % (head or "the working tree", base), root
+
+
+def run(args):
+    folder = os.path.realpath(tempfile.mkdtemp(prefix="notarefactor-"))
+    try:
+        if args.base and args.head and args.base.partition(":")[0].endswith(".py"):
+            old_root, new_root, files, only, against = two_files(args, folder)
+            root = os.getcwd()
+        elif args.base and args.head and os.path.isdir(args.base) and os.path.isdir(args.head):
+            old_root, new_root, files, only, against = two_folders(args)
+            root = os.getcwd()
+        else:
+            old_root, new_root, files, only, against, root = from_git(args, folder)
+        python = args.python or find_python(root)
+        options = engine.Options(runs=args.runs, seconds=args.seconds, seed=args.seed, jobs=args.jobs,
+                                 old_python=args.old_python or python, new_python=args.new_python or python,
+                                 sandbox=not args.no_sandbox)
+        units, notes = changes.plan(old_root, new_root, files, only, everything=bool(args.all))
+        loud = not (args.json or args.markdown) and sys.stderr.isatty()
+        todo = sum(1 for u in units if not u.same_code)
+        done = []
+
+        def progress(result):
+            done.append(result)
+            sys.stderr.write("\r\033[K%d/%d %s" % (len(done), todo, result.unit.name))
+            sys.stderr.flush()
+
+        wall = engine.sandbox_name() if options.sandbox else None
+        if todo and not wall:
+            print("notarefactor: no system sandbox in use; side effects are only blocked inside Python.", file=sys.stderr)
+        results = engine.check(old_root, new_root, units, options, progress if loud else None)
+        if loud and done:
+            sys.stderr.write("\r\033[K")
+        if args.write_tests:
+            text = report.tests(results, lambda pieces: engine.try_tests(old_root, new_root, results, pieces, options))
+            with open(args.write_tests, "w", encoding="utf-8") as f:
+                f.write(text)
+        return results, notes, against, wall
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def exit_code(results, strict=False):
+    verdicts = {r.verdict for r in results}
+    if engine.DIFFERENT in verdicts or strict and verdicts & {engine.INTERNAL, engine.WEAK, engine.UNTESTED}:
+        return 1
+    if verdicts and verdicts <= {engine.WEAK, engine.UNTESTED}:
+        return 2
+    return 0
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        results, notes, against, wall = run(args)
+    except changes.UserError as e:
+        print("notarefactor: %s" % e, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    if args.json:
+        print(json.dumps(dict(report.as_dict(results, notes, against), sandbox=wall), indent=2, ensure_ascii=False))
+    elif args.markdown:
+        print(report.markdown(results, notes, against))
+    else:
+        print("Comparing %s.\n" % against)
+        print(report.text(results, notes, report.wants_color(sys.stdout)))
+    code = exit_code(results, args.strict)
+    return 2 if code == 0 and any(changes.UNPARSED in n for n in notes) else code

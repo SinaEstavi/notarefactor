@@ -1,0 +1,189 @@
+# notarefactor
+
+**"Just a refactor", says the agent. This finds the input that proves it wrong.**
+
+![notarefactor runs on two commits and prints NOT A REFACTOR with a counterexample](docs/demo.svg)
+
+`git diff` shows what changed in the text. `notarefactor` shows what changed in the behaviour. It runs the
+old and the new version of every changed Python function side by side, on inputs it works out from the code,
+until the two disagree. Then it shrinks the input and hands it to you.
+
+No tests, no type hints, no configuration, no API key. Nothing leaves your machine.
+
+```sh
+uv tool install git+https://github.com/SinaEstavi/notarefactor    # or: pipx install git+https://...
+cd your-repo
+notarefactor            # uncommitted changes, or this branch against main
+```
+
+## Ten clean-ups that would pass review
+
+All ten read well. All ten change what the function does. One run finds an input for each
+([before](examples/looks_right_old.py), [after](examples/looks_right_new.py)).
+
+| Clean-up | Call it found | Before | After |
+| --- | --- | --- | --- |
+| `items[len(items) - n:]` → `items[-n:]` | `last_n(',', 0)` | `''` | `','` |
+| order-keeping loop → `list(set(items))` | `unique([1, 0])` | `[1, 0]` | `[0, 1]` |
+| `dict(a); .update(b)` → `{**b, **a}` | `merge({'value': 1}, {'value': 0})` | `{'value': 0}` | `{'value': 1}` |
+| `sum(x) / len(x) if x else 0` → `statistics.mean(x)` | `average([])` | `0` | `StatisticsError` |
+| `u.get("name") or "guest"` → `u.get("name", "guest")` | `display_name({'name': None})` | `'guest'` | `None` |
+| `startswith` and slice → `lstrip(prefix)` | `without_prefix('0', ' 0')` | `'0'` | `''` |
+| `int(x * 100)` → `round(x * 100)` | `to_cents(2.675)` | `267` | `268` |
+| `text.count("\n") + 1` → `len(text.splitlines())` | `line_count('')` | `1` | `0` |
+| joined by hand → `urljoin(base, path)` | `join_url('', '')` | `'/'` | `''` |
+| sorted copy → `players.sort()` | `leaderboard([{'score': 0, …}, {'score': 1, …}])` | argument untouched | your list is reordered |
+
+```sh
+notarefactor examples/looks_right_old.py examples/looks_right_new.py
+```
+
+## What it found in Python itself
+
+Python 3.14 has faster and tidier versions of many standard-library functions. We gave notarefactor the 3.13.2
+and 3.14.6 files and nothing else. These are some of the calls it came back with. We checked each one by hand
+in both interpreters.
+
+| Call | Python 3.13.2 | Python 3.14.6 |
+| --- | --- | --- |
+| `TextWrapper(width=3).wrap('aa\na1a0')` | `['aa ', 'a1a', '0']` | `['aa', 'a1a', '0']` |
+| `textwrap.dedent('\xa0')` | `'\xa0'` | `''` |
+| `urllib.parse.urldefrag('http:#')` | url is `'http://'` | url is `'http:'` |
+| `urllib.parse.urljoin('#', '#')` | `''` | `'#'` |
+| `difflib.unified_diff([], '')` | no lines | `TypeError` |
+| `TopologicalSorter().prepare()`, twice | `ValueError` | allowed |
+| `fnmatch.translate('*.py')` | ends in `\Z` | ends in `\z` |
+
+The first one comes from a one-line change that also caused
+[gh-140627](https://github.com/python/cpython/issues/140627). A user ran into that and reported it by hand; in the words
+of a core developer, "This corner case was not foreseen." Most of the others look intended. That is the point: the list is
+what an upgrade means for *behaviour*, whether or not someone remembered to write it down. (`wrap` needed `--seconds 20`,
+the rest came up within 3 seconds per function.)
+
+Package upgrades work the same way: give it two folders. Between `idna` 3.10 and 3.22 it reports, among others:
+
+| Call | idna 3.10 | idna 3.22 |
+| --- | --- | --- |
+| `encode('ß', uts46=True, transitional=True)` | `b'ss'` | `b'xn--zca'` |
+| `check_label(b'\xff')` | `UnicodeDecodeError` | `IDNAError` |
+
+So with that option `straße.de` is now a different domain name. The change is deliberate, and good to know before you ship it.
+
+You can also keep your code as it is and compare two environments, before you upgrade Python or a dependency:
+
+```sh
+notarefactor --old-python .venv/bin/python --new-python .venv-new/bin/python --all src/billing.py
+```
+
+## For coding agents
+
+Agents often end a change with "no behaviour change". Let them check it. The [skill](skills/notarefactor/SKILL.md) tells an
+agent when to run the tool and how to read the answer.
+
+- **Claude Code**: `claude --plugin-dir /path/to/notarefactor`, or copy `skills/notarefactor` into `.claude/skills/`.
+- **Codex, Cursor, Gemini CLI and others**: add this to `AGENTS.md`:
+
+```md
+Before you call a Python change a refactor, or write "no behaviour change", run `notarefactor --json`.
+If a verdict is "different", fix it or name the change and its counterexample in the pull request.
+```
+
+`--markdown` prints a block for the pull request. `--write-tests FILE` turns the counterexamples into pytest
+tests that hold the old behaviour. Each of those tests is run first: it is only written if it passes on the old
+version and fails on the new one.
+
+In GitHub Actions the report goes to the job summary (`fail: true` makes it a gate):
+
+```yaml
+- uses: actions/checkout@v4
+  with: { fetch-depth: 0 }
+- uses: SinaEstavi/notarefactor@main
+```
+
+## How it works
+
+1. **Pair.** Git gives the old and new files. Functions that differ only in comments, hints, docstrings or local
+   names are skipped. Functions that call a changed helper are included, and a moved function is followed.
+2. **Guess.** Your code says what it wants: `row["price"] * 2` needs a mapping with a numeric `price`. Hints and
+   defaults are used when they exist, and so are the literal arguments in your tests, docs and README.
+3. **Run.** Each version runs in its own process with the same clock, the same random numbers and the same input.
+4. **Aim.** Small probes report which branches ran and which values were compared. If the code asks `total > 500`,
+   the next input has a total of 500.
+5. **Compare** the result, the exception, changed arguments, public state, printed output, attempted side effects, and
+   for objects, what the next call returns.
+6. **Shrink and confirm.** The input is cut down, then repeated in fresh processes with other hash seeds, another clock
+   and other random numbers. If it does not hold every time, it is not reported.
+
+## Reading the answer
+
+| Verdict | Meaning |
+| --- | --- |
+| `NOT A REFACTOR` | Here is a call that behaves differently. |
+| `no difference found` | Evidence, not proof. The number of runs and branches is shown. |
+| `internal change` | A private helper differs, but the functions that use it do not. |
+| `not enough evidence`, `not tested` | It could not build good enough inputs, and it says why. |
+
+Exit codes: `0` nothing found, `1` behaviour changed, `2` nothing settled or wrong usage.
+
+A difference is not always a bug. Sometimes it is the reason for the change. Then the counterexample is the sentence
+your pull request was missing.
+
+## Measured
+
+The standard library again, because we did not write it. The benchmark takes one function, makes one small edit to it
+(`<` for `<=`, a dropped branch, an index off by one) and asks notarefactor what changed. It gets no hints. The sample below
+was drawn once, after the last change to the search, and was not used to tune it.
+
+| Edit | Functions | Reported as different | "Not enough evidence" | "No difference found" |
+| --- | --- | --- | --- | --- |
+| One planted bug, 46 modules that work on ordinary data | 100 | **71** | 13 | 16 |
+| One planted bug, 17 modules that work on syntax trees, frames and archives | 30 | **13** | 12 | 5 |
+| An edit that cannot change behaviour | 100 | **0** | 15 | 85 |
+
+Read the last column of the first row as the honest price: about one planted bug in six got past it. Some of those cannot be
+seen from outside at all, and we did not count how many. When it did find one, the confirmed counterexample took 1.4 seconds
+in the middle case and 2.6 seconds or less in nine of ten (Apple M5 Max, Python 3.14, 2 seconds of search per function).
+
+```sh
+python benchmarks/mutants.py --count 100 --seed 202
+python benchmarks/mutants.py --count 30 --seed 202 --population language
+python benchmarks/mutants.py --count 100 --seed 202 --controls
+```
+
+## Safety
+
+The changed functions really run, so they are fenced in. Writing outside a throw-away folder, starting a process, opening
+a connection or signalling another process is refused inside Python and, separately, by the operating system
+(`sandbox-exec` on macOS, `bwrap` on Linux when it is installed; you are told when neither is there). Refused actions are
+recorded, so a changed side effect shows up as a difference. Files that git ignores, such as `.env`, are not copied and
+cannot end up in a report. Environment variables are not passed on, apart from a short list such as `PATH`.
+
+This protects you from ordinary code doing its ordinary job. It is not a jail for hostile code.
+See [SECURITY.md](SECURITY.md).
+
+## Limits
+
+- Python 3.9 or newer, on macOS or Linux. Windows is untested.
+- It finds differences. It never proves that there are none.
+- Functions that need a database, a live service, a framework request or a large object graph usually end as
+  `not enough evidence`. The tool says so instead of guessing.
+- Speed and memory use are not compared, and neither are log lines, warnings or the wording of errors. The last three
+  are mentioned as details.
+- `1` and `1.0`, a list and a tuple, or two floats that agree to about ten digits count as the same value, again with a note.
+
+## Related work
+
+Running two implementations against each other is an old idea (McKeeman, *Differential Testing for Software*, 1998). We did
+not find a tool that does it for any commit with nothing to set up, so we wrote one. If you want something else:
+
+- [Hypothesis](https://github.com/HypothesisWorks/hypothesis) is the right tool when you can state a property yourself.
+- [CrossHair](https://github.com/pschanely/CrossHair) has `diffbehavior`, which compares two typed functions symbolically.
+- [Pynguin](https://github.com/se2p/pynguin) generates regression tests for a module.
+- [Testora](https://arxiv.org/abs/2503.18597) uses a language model to judge pull requests.
+- BeTell and RealDiff compare what your *existing* tests record before and after.
+
+## Licence
+
+[MIT](LICENSE). Made by [Sina Estavi](https://sinaestavi.com).
+
+*Ceci n'est pas un refactor.*

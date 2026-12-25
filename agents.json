@@ -1,0 +1,12 @@
+{
+  "name": "notarefactor",
+  "version": "0.1.0",
+  "purpose": "Find an input on which the old and new version of a changed Python function behave differently.",
+  "when": ["after a refactor", "before claiming no behaviour change", "before a dependency or Python upgrade"],
+  "skill": "skills/notarefactor/SKILL.md",
+  "command": "uvx --from git+https://github.com/SinaEstavi/notarefactor notarefactor --json",
+  "requires": { "python": ">=3.9", "git": true, "network": false, "apiKey": false, "configuration": false },
+  "outputs": ["text", "json", "markdown", "pytest"],
+  "verdicts": ["different", "same", "internal", "identical", "weak", "untested"],
+  "exitCodes": { "0": "no difference found", "1": "behaviour changed", "2": "nothing settled, or wrong usage" }
+}

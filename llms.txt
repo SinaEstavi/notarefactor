@@ -1,0 +1,9 @@
+# notarefactor
+
+> Finds an input on which the old and new version of a changed Python function behave differently. Use it after a
+> refactor and before writing "no behaviour change". Command: `uvx --from git+https://github.com/SinaEstavi/notarefactor notarefactor --json`
+
+- [Skill for coding agents](skills/notarefactor/SKILL.md): when to run it, how to read each verdict
+- [Machine-readable description](agents.json): command, outputs, exit codes
+- [README](README.md): how it works, what was measured, limits
+- [Security](SECURITY.md): what runs and what is blocked

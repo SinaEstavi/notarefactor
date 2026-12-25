@@ -1,0 +1,8 @@
+- id: notarefactor
+  name: notarefactor (did behaviour change?)
+  description: Runs the old and new version of every changed Python function side by side.
+  entry: notarefactor --seconds 3
+  language: python
+  pass_filenames: false
+  types: [python]
+  stages: [pre-push, manual]

@@ -1,0 +1,9 @@
+{
+  "name": "notarefactor",
+  "version": "0.1.0",
+  "description": "After a refactor, find the input where the old and new Python code disagree.",
+  "author": { "name": "Sina Estavi", "url": "https://sinaestavi.com" },
+  "homepage": "https://github.com/SinaEstavi/notarefactor",
+  "license": "MIT",
+  "skills": "./skills/"
+}
