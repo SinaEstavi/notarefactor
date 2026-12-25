@@ -149,18 +149,17 @@ your pull request was missing.
 ## Measured
 
 The standard library again, because we did not write it. The benchmark takes one function, makes one small edit to it
-(`<` for `<=`, a dropped branch, an index off by one) and asks notarefactor what changed. It gets no hints. The sample below
-was drawn once, after the last change to the search, and was not used to tune it.
+(`<` for `<=`, a dropped branch, an index off by one) and asks notarefactor what changed. It gets no hints. The sample below was re-run with seed 404 after the last change to the search, and was not used to tune it.
 
 | Edit | Functions | Reported as different | "Not enough evidence" | "No difference found" |
 | --- | --- | --- | --- | --- |
-| One planted bug, 46 modules that work on ordinary data | 100 | **76** | 13 | 11 |
-| One planted bug, 17 modules that work on syntax trees, frames and archives | 30 | **16** | 10 | 4 |
-| An edit that cannot change behaviour | 100 | **0** | 17 | 83 |
+| One planted bug, 46 modules that work on ordinary data | 100 | **79** | 14 | 7 |
+| One planted bug, 17 modules that work on syntax trees, frames and archives | 30 | **16** | 14 | 0 |
+| An edit that cannot change behaviour | 100 | **0** | 24 | 76 |
 
-Read the last column of the first row as the honest price: about one planted bug in nine got past it. Some of those cannot be
-seen from outside at all, and we did not count how many. When it did find one, the confirmed counterexample took 1.2 seconds
-in the middle case and 2.3 seconds or less in nine of ten (a busy Apple M5 Max, Python 3.14, 2 seconds of search per function).
+Read the last column of the first row as the honest price: about one planted bug in fourteen got past it. Some of those cannot be
+seen from outside at all, and we did not count how many. When it did find one, the confirmed counterexample took 3.0 seconds
+in the middle case and 5.9 seconds or less in nine of ten (Apple M5 Max, Python 3.14.6, 5 workers, 2 seconds of search per function).
 
 ```sh
 python benchmarks/mutants.py --count 100 --seed 404
@@ -201,8 +200,8 @@ This protects you from ordinary code doing its ordinary job. It is not a jail fo
   settings of Python itself: the environment, the working folder, `sys.path`, log levels, warning filters and a few more.
 - A docstring counts when the file itself reads `__doc__`. When only something from elsewhere may read it (a command line, a
   tool for an AI), it is mentioned.
-- Inputs are arguments and the state of the object. The contents of files, environment variables and other modules are not
-  varied.
+- Inputs are arguments, the state of the object, and — when the code asks for them — environment variables, command-line
+  arguments (`sys.argv`) and standard input (`sys.stdin`). The contents of files and other modules are not varied.
 - Removed or renamed functions, parameters and fields are listed, not judged: whether someone needs them, you know better.
 - Speed and memory use are not compared. Log lines, warnings, the wording of errors, waiting times, and whether you get the
   same object or a copy of it are mentioned as details.

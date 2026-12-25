@@ -49,6 +49,7 @@ import sys
 import time
 import types
 import typing
+import urllib.parse
 import uuid
 import warnings
 
@@ -422,19 +423,44 @@ def _fd_path(fd):
 
 
 def _in_box(path, dir_fd=None):
-    if isinstance(path, int):
+    if isinstance(path, int) and not isinstance(path, bool):
         return True
     try:
         name = os.fsdecode(path)
-    except (TypeError, ValueError):
-        return True
-    if isinstance(dir_fd, int) and dir_fd >= 0 and not os.path.isabs(name):
-        folder = _fd_path(dir_fd)
-        if folder is None:
-            return False
-        name = os.path.join(folder, name)
-    real = os.path.realpath(name)
+        if isinstance(dir_fd, int) and not isinstance(dir_fd, bool) and dir_fd >= 0 and not os.path.isabs(name):
+            folder = _fd_path(dir_fd)
+            if folder is None:
+                return False
+            name = os.path.join(folder, name)
+        real = os.path.realpath(name)
+    except (TypeError, ValueError, OSError):
+        return False
     return real == os.devnull or (real + os.sep).startswith(BOX + os.sep)
+
+
+def _sqlite_in_box(target):
+    try:
+        raw = os.fsdecode(target)
+    except (TypeError, ValueError):
+        return False
+    if raw in (":memory:", ""):
+        return True
+    if raw[:5].lower() == "file:":
+        try:
+            parts = urllib.parse.urlsplit(raw)
+            if parts.netloc.lower() not in ("", "localhost") or "\x00" in raw:
+                return False
+            path = urllib.parse.unquote(parts.path)
+            if "\x00" in path:
+                return False
+            if path == ":memory:":
+                return True
+            if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
+            return _in_box(path)
+        except (TypeError, ValueError):
+            return False
+    return _in_box(raw)
 
 
 def _refuse(event, what):
@@ -446,21 +472,30 @@ def _refuse(event, what):
 
 def close_gaps():
     """A few calls that change the outside world raise no audit event, or hide where they do it."""
+    native = sys.modules.get(os.name)
+    targets = [m for m in (os, native) if m is not None]
     real_open = os.open
 
     def guarded_open(path, flags, mode=0o777, *, dir_fd=None):
         if not _inside and flags & WRITING and not _in_box(path, dir_fd):
             _refuse("write", str(path))
-        return real_open(path, flags, mode, dir_fd=dir_fd)
+        return real_open(path, flags, mode) if dir_fd is None else real_open(path, flags, mode, dir_fd=dir_fd)
 
-    os.open = guarded_open
+    for mod in targets:
+        if hasattr(mod, "open"):
+            mod.open = guarded_open
     for name in ("mkfifo", "mknod"):
         if hasattr(os, name):
-            def guarded(path, *args, _real=getattr(os, name), _name=name, dir_fd=None, **kwargs):
+            real = getattr(os, name)
+
+            def guarded(path, *args, _real=real, _name=name, dir_fd=None, **kwargs):
                 if not _in_box(path, dir_fd):
                     _refuse("os." + _name, str(path))
-                return _real(path, *args, dir_fd=dir_fd, **kwargs)
-            setattr(os, name, guarded)
+                return _real(path, *args, **kwargs) if dir_fd is None else _real(path, *args, dir_fd=dir_fd, **kwargs)
+
+            for mod in targets:
+                if hasattr(mod, name):
+                    setattr(mod, name, guarded)
     try:
         import _posixsubprocess
     except ImportError:
@@ -494,16 +529,21 @@ def _audit(event, args):
                 return
             what = ("write", str(path))
         elif event == "sqlite3.connect":
-            if str(args[0]) in (":memory:", "") or _in_box(args[0]):
+            if _sqlite_in_box(args[0]):
                 TOUCHED = True
                 return
             what = ("sqlite3", str(args[0]))
         elif event in PATH_EVENTS:
-            paths = [a for a in args if isinstance(a, (str, bytes, os.PathLike))]
-            if event == "os.symlink":
-                paths = paths[1:]  # where the link points does not matter, where it is made does
-            folder = args[-1] if event in HAS_DIR_FD else None
-            if paths and all(_in_box(p, folder) for p in paths):
+            if event in ("os.rename", "os.link"):
+                paths = list(args[:2])
+                ok = len(args) >= 4 and _in_box(args[0], args[-2]) and _in_box(args[1], args[-1])
+            else:
+                paths = [a for a in args if isinstance(a, (str, bytes, os.PathLike))]
+                if event == "os.symlink":
+                    paths = paths[1:]  # where the link points does not matter, where it is made does
+                folder = args[-1] if event in HAS_DIR_FD else None
+                ok = bool(paths) and all(_in_box(p, folder) for p in paths)
+            if ok:
                 TOUCHED = True
                 return
             what = (event, " ".join(str(p) for p in paths))
@@ -2105,6 +2145,19 @@ def this_version(path, originals, root):
     return copy_ if os.path.exists(copy_) else path if nearest == originals[0] else None
 
 
+_STDLIB_DIR = None if hasattr(sys, "stdlib_module_names") else __import__("sysconfig").get_paths()["stdlib"]
+
+
+def _is_stdlib(name):
+    """Does this top-level module come with Python? Mirrors changes.standard() for standalone worker.py."""
+    known = getattr(sys, "stdlib_module_names", None)
+    if known is not None:
+        return name in known
+    ends = [".py", os.sep + "__init__.py"] + importlib.machinery.EXTENSION_SUFFIXES
+    return name in sys.builtin_module_names or any(
+        os.path.isfile(os.path.join(_STDLIB_DIR, folder, name + end)) for folder in ("", "lib-dynload") for end in ends)
+
+
 def load(cfg):
     global ROOT, MODULE, AROUND, LEFT, OURS
     root = cfg["root"]
@@ -2129,7 +2182,8 @@ def load(cfg):
     name = cfg["module"]
     sys.argv, sys.stdin = Words([path]), io.TextIOWrapper(Typed(), encoding="utf-8")
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        if name in sys.modules or name in getattr(sys, "stdlib_module_names", ()) \
+        top = name.partition(".")[0]
+        if top in sys.modules or top in sys.builtin_module_names or _is_stdlib(top) \
                 or not all(part.isidentifier() for part in name.split(".")):
             # Same name as something Python already uses: load our file beside it.
             spec = importlib.util.spec_from_file_location("nar_" + re.sub(r"\W", "_", name), path)

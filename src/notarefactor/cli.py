@@ -253,7 +253,7 @@ def run(args):
             saved = write_tests(args.write_tests, text, args.overwrite)
         return results, notes, job.against, wall, saved
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
+        changes.remove_tree(folder)
 
 
 def exit_code(results, notes, strict=False):

@@ -114,10 +114,14 @@ class Action(Case):
 
     def test_arguments_on_several_lines_and_no_tests_in_the_checkout(self):
         step = self.write("step.sh", Path(ROOT, "action.yml").read_text().split("      run: |\n", 1)[1])
-        os.chmod(self.write("python3", "#!/bin/sh\necho report\nprintf '[%s]' \"$@\" >&2\n"), 0o755)
-        env = dict(os.environ, PATH=self.dir + os.pathsep + os.environ["PATH"], BASE="main", PROJECT_PYTHON="python", TOOL="src",
+        self.write("tool/notarefactor/__init__.py", "")
+        self.write("tool/notarefactor/cli.py",
+                   "import sys\ndef main(argv=None):\n    print('report')\n    print(''.join('[%s]' % a for a in argv), file=sys.stderr)\n    return 0\n")
+        env = dict(os.environ, BASE="main", PROJECT_PYTHON="python", TOOL=os.path.join(self.dir, "tool"),
                    RUNNER_TEMP=self.dir, GITHUB_STEP_SUMMARY=os.path.join(self.dir, "summary"))
-        for more, code, said in (("--strict\n--only  a*b\n", 0, "[--strict][--only][a*b]"), ("", 0, "[--markdown]"), ("--wri x.py", 2, "--write-tests")):
+        for more, code, said in (("--strict\n--only  a*b\n", 0, "[--strict][--only][a*b]"),
+                                 ('--only "a b"', 0, "[--only][a b]"), ("", 0, "[--markdown]"),
+                                 ("--wri x.py", 2, "--write-tests"), ("--strict 'unclosed", 2, "Could not parse args")):
             done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", step], env=dict(env, MORE=more), cwd=self.dir,
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
             self.assertEqual(done.returncode, code, done.stdout)

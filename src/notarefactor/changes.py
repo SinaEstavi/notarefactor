@@ -850,8 +850,34 @@ def seen_by_git(root):
 
 def is_foreign(folder):
     """A folder of installed or generated files: a virtual environment, whatever it is called, node_modules, caches."""
-    return os.path.basename(folder) in ("__pycache__", "node_modules", "site-packages", ".git") or \
+    return os.path.basename(folder) in ("__pycache__", "node_modules", "site-packages", ".git",
+                                          ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache") or \
         os.path.isfile(os.path.join(folder, "pyvenv.cfg"))
+
+
+def remove_tree(path):
+    """Remove a folder even when tested code took write or list rights away from subfolders."""
+    if not path or not os.path.lexists(path):
+        return
+    if os.path.islink(path) or not os.path.isdir(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    for here, dirs, _files in os.walk(path):
+        for name in dirs:
+            inner = os.path.join(here, name)
+            if not os.path.islink(inner):
+                try:
+                    os.chmod(inner, 0o700)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
 
 
 def without_git(root):
@@ -883,9 +909,12 @@ def python_files(root):
     for here, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if not is_foreign(os.path.join(here, d)))
         for path in (os.path.join(here, f) for f in sorted(files) if f.endswith(".py")):
-            if os.path.isfile(path):
-                with open(path, "rb") as f:
-                    yield os.path.relpath(path, root), f.read()
+            try:
+                if os.path.isfile(path):
+                    with open(path, "rb") as f:
+                        yield os.path.relpath(path, root), f.read()
+            except OSError:
+                continue
 
 
 def left_out(old, new, old_copy, new_copy):

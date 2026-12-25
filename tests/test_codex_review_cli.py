@@ -193,6 +193,28 @@ class Action(Case):
             self.assertTrue(failed, code)
             self.assertIn("the reason", log), self.assertIn("the reason", summary)
 
+    def test_more_args_are_shell_split_and_write_tests_refused(self):
+        import json
+        with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as f:
+            script = f.read().split("      run: |\n", 1)[1]
+        self.write("tool/notarefactor/__init__.py", "")
+        self.write("tool/notarefactor/cli.py",
+                   "import json, sys\ndef main(argv=None):\n    print(json.dumps(argv))\n    return 0\n")
+        self.write("summary.md", "")
+        base_env = dict(os.environ, BASE="main", PROJECT_PYTHON="python3", RUNNER_TEMP=self.dir,
+                        TOOL=os.path.join(self.dir, "tool"), GITHUB_STEP_SUMMARY=os.path.join(self.dir, "summary.md"))
+        for more, want_rc, want_tail in (
+                ('--runs 50 --only "a b"', 0, ["--runs", "50", "--only", "a b"]),
+                ("--write-tests out.py", 2, None),
+                ("--strict 'unclosed", 2, None)):
+            env = dict(base_env, MORE=more)
+            done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", self.write("step.sh", script)],
+                                  cwd=self.dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+            self.assertEqual(done.returncode, want_rc, done.stdout)
+            if want_tail is not None:
+                got = json.loads(done.stdout.strip())
+                self.assertEqual(got, ["main...HEAD", "--python", "python3", "--markdown"] + want_tail)
+
 
 class SystemSandbox(Case):
     @unittest.skipUnless(engine.sandbox_name(), "no system sandbox can be used here; the checks inside Python are tested alone")

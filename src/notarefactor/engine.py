@@ -212,7 +212,7 @@ class Side:
 
     def close(self):
         self.stop()
-        shutil.rmtree(self.box, ignore_errors=True)
+        changes.remove_tree(self.box)
 
 
 class Pair:
