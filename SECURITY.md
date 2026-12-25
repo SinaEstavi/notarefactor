@@ -54,7 +54,8 @@ so, and `"sandbox"` is `null` in the JSON.
 ## What this is not
 
 A jail for hostile code. Do not use it on code you would not run. Native extensions, `ctypes`, and deliberate tampering
-with Python internals (`__main__` or function closures) can step around the checks inside Python; what they do is then
+with Python internals (`__main__`, function closures, or calling C-level `sqlite3.Connection.__bases__[0].set_authorizer`
+directly on the immutable C type) can step around the checks inside Python; what they do is then
 limited by the system's column alone. The Python hook guards file writes (including `open` modes with `flags=0`,
 `dir_fd`, `posix`/`nt` `open`/`mkfifo`/`mknod`, `sqlite3` `connect`/`ATTACH`/`VACUUM INTO`, `dbm`/`shelve`, and
 `readline` history) with per-thread state, but does not hook `multiprocessing.shared_memory.SharedMemory`,
