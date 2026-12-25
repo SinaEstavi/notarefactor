@@ -46,6 +46,7 @@ import shutil
 import signal
 import stat
 import sys
+import threading
 import time
 import types
 import typing
@@ -388,8 +389,16 @@ HELPERS = {"_nar_c": _nar_c, "_nar_h": _nar_h, "_nar_d": _nar_d, "_nar_k": _nar_
 EFFECTS = []
 BOX = None
 TOUCHED = False
-_inside = False
+_STATE = threading.local()
 ASKING = False
+
+
+def _is_inside():
+    return getattr(_STATE, "inside", False)
+
+
+def _set_inside(flag):
+    _STATE.inside = flag
 
 PATH_EVENTS = {
     "os.remove", "os.rename", "os.rmdir", "os.mkdir", "os.chmod", "os.chown", "os.link",
@@ -422,45 +431,63 @@ def _fd_path(fd):
         return None
 
 
-def _in_box(path, dir_fd=None):
+def _in_box(path, dir_fd=None, allow_devnull=False, box=None):
+    target_box = BOX if box is None else box
+    if not target_box:
+        return False
     if isinstance(path, int) and not isinstance(path, bool):
         return True
     try:
         name = os.fsdecode(path)
-        if isinstance(dir_fd, int) and not isinstance(dir_fd, bool) and dir_fd >= 0 and not os.path.isabs(name):
-            folder = _fd_path(dir_fd)
-            if folder is None:
-                return False
-            name = os.path.join(folder, name)
+        if "\x00" in name:
+            return False
+        if dir_fd is not None:
+            fd = int.__index__(operator.index(dir_fd)) if type(dir_fd) is not int else dir_fd
+            if fd >= 0 and not os.path.isabs(name):
+                folder = _fd_path(fd)
+                if folder is None:
+                    return False
+                name = os.path.join(folder, name)
         real = os.path.realpath(name)
+        if "\x00" in real:
+            return False
     except (TypeError, ValueError, OSError):
         return False
-    return real == os.devnull or (real + os.sep).startswith(BOX + os.sep)
+    return (allow_devnull and real == os.devnull) or (real + os.sep).startswith(target_box + os.sep)
 
 
-def _sqlite_in_box(target):
+def _sqlite_in_box(target, box=None):
     try:
         raw = os.fsdecode(target)
     except (TypeError, ValueError):
+        return False
+    if "\x00" in raw:
         return False
     if raw in (":memory:", ""):
         return True
     if raw[:5].lower() == "file:":
         try:
-            parts = urllib.parse.urlsplit(raw)
-            if parts.netloc.lower() not in ("", "localhost") or "\x00" in raw:
-                return False
-            path = urllib.parse.unquote(parts.path)
+            body = raw[5:].split("#", 1)[0].split("?", 1)[0]
+            if body.startswith("//"):
+                rest = body[2:]
+                slash = rest.find("/")
+                authority = rest if slash < 0 else rest[:slash]
+                path = "" if slash < 0 else rest[slash:]
+                if authority.lower() not in ("", "localhost"):
+                    return False
+            else:
+                path = body
+            path = urllib.parse.unquote(path)
             if "\x00" in path:
                 return False
             if path == ":memory:":
                 return True
             if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
                 path = path[1:]
-            return _in_box(path)
+            return _in_box(path, box=box)
         except (TypeError, ValueError):
             return False
-    return _in_box(raw)
+    return _in_box(raw, box=box)
 
 
 def _refuse(event, what):
@@ -470,95 +497,225 @@ def _refuse(event, what):
     raise EffectBlocked(1, "blocked by notarefactor: %s %s" % what)
 
 
-def close_gaps():
-    """A few calls that change the outside world raise no audit event, or hide where they do it."""
+def _plain_int(value):
+    return value if type(value) is int else int.__index__(operator.index(value))
+
+
+def _is_write_mode(mode):
+    if isinstance(mode, str):
+        return any(ch in mode for ch in "wax+")
+    if isinstance(mode, (bytes, bytearray)):
+        return any(ch in mode for ch in b"wax+")
+    return False
+
+
+def _install_wall(box):
+    """Install the audit hook and wrap stdlib write paths that bypass audit events or omit dir_fd."""
+    in_box = _in_box
+    sql_ok = _sqlite_in_box
+    refuse = _refuse
+    local = _STATE
     native = sys.modules.get(os.name)
     targets = [m for m in (os, native) if m is not None]
     real_open = os.open
 
     def guarded_open(path, flags, mode=0o777, *, dir_fd=None):
-        if not _inside and flags & WRITING and not _in_box(path, dir_fd):
-            _refuse("write", str(path))
+        if not getattr(local, "inside", False):
+            try:
+                is_write = bool(int.__and__(_plain_int(flags), WRITING))
+            except (TypeError, ValueError):
+                is_write = True
+            if is_write and not in_box(path, dir_fd, allow_devnull=True, box=box):
+                refuse("write", str(path))
         return real_open(path, flags, mode) if dir_fd is None else real_open(path, flags, mode, dir_fd=dir_fd)
 
     for mod in targets:
         if hasattr(mod, "open"):
             mod.open = guarded_open
+
+    def make_node_guard(real, ev_name):
+        def guarded(path, *args, dir_fd=None, **kwargs):
+            if not getattr(local, "inside", False) and not in_box(path, dir_fd, box=box):
+                refuse("os." + ev_name, str(path))
+            return real(path, *args, **kwargs) if dir_fd is None else real(path, *args, dir_fd=dir_fd, **kwargs)
+        return guarded
+
     for name in ("mkfifo", "mknod"):
         if hasattr(os, name):
-            real = getattr(os, name)
-
-            def guarded(path, *args, _real=real, _name=name, dir_fd=None, **kwargs):
-                if not _in_box(path, dir_fd):
-                    _refuse("os." + _name, str(path))
-                return _real(path, *args, **kwargs) if dir_fd is None else _real(path, *args, dir_fd=dir_fd, **kwargs)
-
+            fn = make_node_guard(getattr(os, name), name)
             for mod in targets:
                 if hasattr(mod, name):
-                    setattr(mod, name, guarded)
+                    setattr(mod, name, fn)
+
+    try:
+        import sqlite3
+        attach_code = getattr(sqlite3, "SQLITE_ATTACH", 24)
+        real_connect = sqlite3.connect
+        real_set_auth = sqlite3.Connection.set_authorizer
+
+        def attach_guard(conn):
+            holder = [None]
+
+            def check(action, a1, a2, db, trigger):
+                if action == attach_code and (a1 is None or not sql_ok(a1, box=box)):
+                    if not ASKING:
+                        EFFECTS.append(("sqlite3.attach", _scrub(str(a1))))
+                    return sqlite3.SQLITE_DENY
+                cb = holder[0]
+                return cb(action, a1, a2, db, trigger) if cb is not None else sqlite3.SQLITE_OK
+
+            real_set_auth(conn, check)
+            return holder
+
+        def safe_factory(base):
+            class _SafeConnection(base):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, **kw)
+                    self._nar_auth = attach_guard(self)
+
+                def set_authorizer(self, callback):
+                    self._nar_auth[0] = callback
+            return _SafeConnection
+
+        safe_default = safe_factory(sqlite3.Connection)
+        factory_cache = {sqlite3.Connection: safe_default}
+
+        def guarded_connect(*args, **kwargs):
+            if "factory" in kwargs and kwargs["factory"] is not None:
+                base = kwargs["factory"]
+                kwargs["factory"] = factory_cache.setdefault(base, safe_factory(base)) if isinstance(base, type) else base
+            elif len(args) >= 6 and args[5] is not None:
+                base = args[5]
+                wrapped = factory_cache.setdefault(base, safe_factory(base)) if isinstance(base, type) else base
+                args = args[:5] + (wrapped,) + args[6:]
+            else:
+                kwargs["factory"] = safe_default
+            return real_connect(*args, **kwargs)
+
+        sqlite3.connect = guarded_connect
+    except ImportError:
+        attach_guard = None
+
+    for mod_name in ("_dbm", "_gdbm"):
+        try:
+            dbm_mod = __import__(mod_name)
+            real_dbm_open = dbm_mod.open
+        except (ImportError, AttributeError):
+            continue
+
+        def make_dbm_guard(real, label):
+            def guarded(filename, flag="r", *args, **kwargs):
+                if not getattr(local, "inside", False):
+                    read_only = isinstance(flag, str) and flag in ("r", "rf", "rs", "ru")
+                    if not read_only:
+                        try:
+                            raw = os.fsdecode(filename)
+                            ok = all(in_box(raw + ext, box=box) for ext in ("", ".db", ".dir", ".pag", ".dat", ".bak"))
+                        except (TypeError, ValueError):
+                            ok = False
+                        if not ok:
+                            refuse(label, str(filename))
+                return real(filename, flag, *args, **kwargs)
+            return guarded
+
+        guarded_dbm = make_dbm_guard(real_dbm_open, mod_name + ".open")
+        dbm_mod.open = guarded_dbm
+        alias = sys.modules.get({"_dbm": "dbm.ndbm", "_gdbm": "dbm.gnu"}[mod_name])
+        if alias is not None and hasattr(alias, "open"):
+            alias.open = guarded_dbm
+
+    try:
+        import readline
+        for fn_name, pos in (("write_history_file", 0), ("append_history_file", 1)):
+            if hasattr(readline, fn_name):
+                def make_rl_guard(real, label, idx):
+                    def guarded(*args, **kwargs):
+                        target = args[idx] if len(args) > idx else kwargs.get("filename")
+                        if target is None:
+                            target = os.path.join(os.environ.get("HOME", ""), ".history")
+                        if not getattr(local, "inside", False) and not in_box(target, box=box):
+                            refuse(label, str(target))
+                        return real(*args, **kwargs)
+                    return guarded
+                setattr(readline, fn_name, make_rl_guard(getattr(readline, fn_name), "readline." + fn_name, pos))
+    except ImportError:
+        pass
+
     try:
         import _posixsubprocess
     except ImportError:
-        return
+        _posixsubprocess = None
+    if _posixsubprocess is not None:
+        def fork_exec(args, *_rest):  # multiprocessing starts its children with this
+            refuse("run", repr([os.fsdecode(a) for a in args]))
 
-    def fork_exec(args, *_rest):  # multiprocessing starts its children with this
-        _refuse("run", repr([os.fsdecode(a) for a in args]))
+        _posixsubprocess.fork_exec = fork_exec
+        for name in ("subprocess", "multiprocessing.util"):
+            module = sys.modules.get(name)
+            if module is not None and hasattr(module, "_fork_exec"):
+                module._fork_exec = fork_exec
 
-    _posixsubprocess.fork_exec = fork_exec
-    for name in ("subprocess", "multiprocessing.util"):
-        module = sys.modules.get(name)
-        if module is not None and hasattr(module, "_fork_exec"):
-            module._fork_exec = fork_exec
-
-
-def _audit(event, args):
-    global _inside, TOUCHED
-    if _inside or BOX is None:
-        return
-    if event != "open" and event not in PATH_EVENTS and event not in ALWAYS \
-            and event != "sqlite3.connect":
-        return
-    _inside = True
-    try:
-        if event == "open":
-            path, _mode, flags = args
-            if not isinstance(flags, int) or not flags & WRITING:
-                return
-            if _in_box(path) and not ASKING:
-                TOUCHED = True
-                return
-            what = ("write", str(path))
-        elif event == "sqlite3.connect":
-            if _sqlite_in_box(args[0]):
-                TOUCHED = True
-                return
-            what = ("sqlite3", str(args[0]))
-        elif event in PATH_EVENTS:
-            if event in ("os.rename", "os.link"):
-                paths = list(args[:2])
-                ok = len(args) >= 4 and _in_box(args[0], args[-2]) and _in_box(args[1], args[-1])
+    def audit(event, args):
+        global TOUCHED
+        if getattr(local, "inside", False):
+            return
+        if event == "sqlite3.connect/handle":
+            if attach_guard is not None and args:
+                local.inside = True
+                try:
+                    attach_guard(args[0])
+                except sqlite3.ProgrammingError:
+                    pass
+                finally:
+                    local.inside = False
+            return
+        if event != "open" and event not in PATH_EVENTS and event not in ALWAYS \
+                and event != "sqlite3.connect":
+            return
+        local.inside = True
+        try:
+            if event == "open":
+                path, mode, flags = args
+                is_write = (isinstance(flags, int) and bool(int.__and__(flags, WRITING))) or _is_write_mode(mode)
+                if not is_write:
+                    return
+                if in_box(path, allow_devnull=True, box=box) and not ASKING:
+                    TOUCHED = True
+                    return
+                what = ("write", str(path))
+            elif event == "sqlite3.connect":
+                if sql_ok(args[0], box=box):
+                    TOUCHED = True
+                    return
+                what = ("sqlite3", str(args[0]))
+            elif event in PATH_EVENTS:
+                if event in ("os.rename", "os.link"):
+                    paths = list(args[:2])
+                    ok = len(args) >= 4 and in_box(args[0], args[-2], box=box) and in_box(args[1], args[-1], box=box)
+                else:
+                    paths = [a for a in args if isinstance(a, (str, bytes, os.PathLike))]
+                    if event == "os.symlink":
+                        paths = paths[1:]  # where the link points does not matter, where it is made does
+                    folder = args[-1] if event in HAS_DIR_FD else None
+                    ok = bool(paths) and all(in_box(p, folder, box=box) for p in paths)
+                if ok:
+                    TOUCHED = True
+                    return
+                what = (event, " ".join(str(p) for p in paths))
+            elif event == "subprocess.Popen":
+                command, folder, env = args[1:4]
+                own = {k: v for k, v in (env or {}).items() if os.environ.get(k) != v}
+                what = ("run", repr(command) + (" in %s" % folder if folder else "") + (
+                    " with %r in the environment%s" % (own, "" if os.environ.keys() <= env.keys() else " and nothing else") if env is not None else ""))
+            elif event.startswith("socket."):
+                what = ("network", repr(args[-1] if event == "socket.connect" else args[0]))
             else:
-                paths = [a for a in args if isinstance(a, (str, bytes, os.PathLike))]
-                if event == "os.symlink":
-                    paths = paths[1:]  # where the link points does not matter, where it is made does
-                folder = args[-1] if event in HAS_DIR_FD else None
-                ok = bool(paths) and all(_in_box(p, folder) for p in paths)
-            if ok:
-                TOUCHED = True
-                return
-            what = (event, " ".join(str(p) for p in paths))
-        elif event == "subprocess.Popen":
-            command, folder, env = args[1:4]
-            own = {k: v for k, v in (env or {}).items() if os.environ.get(k) != v}
-            what = ("run", repr(command) + (" in %s" % folder if folder else "") + (
-                " with %r in the environment%s" % (own, "" if os.environ.keys() <= env.keys() else " and nothing else") if env is not None else ""))
-        elif event.startswith("socket."):
-            what = ("network", repr(args[-1] if event == "socket.connect" else args[0]))
-        else:
-            what = (event, _scrub(repr(args))[:200])
-        _refuse(*what)
-    finally:
-        _inside = False
+                what = (event, _scrub(repr(args))[:200])
+            refuse(*what)
+        finally:
+            local.inside = False
+
+    sys.addaudithook(audit)
 
 
 # ---------------------------------------------------------------------- determinism
@@ -1452,8 +1609,8 @@ def files_left():
 
 
 def clear_box():
-    global TOUCHED, _inside
-    _inside = True
+    global TOUCHED
+    _set_inside(True)
     try:
         for name in os.listdir(BOX):
             path = os.path.join(BOX, name)
@@ -1467,7 +1624,7 @@ def clear_box():
                         os.chmod(inner, 0o700)
             shutil.rmtree(path, True)
     finally:
-        _inside = False
+        _set_inside(False)
     TOUCHED = False
 
 
@@ -1916,7 +2073,7 @@ def set_world(world):
 
 
 def run_call(call, limit):
-    global CALLING, LISTEN, _inside
+    global CALLING, LISTEN
     owner, attr, kind = TARGETS[call["target"]]
     if call.get("as", kind) != kind:  # used the way the old version is used: a property that became a method is no property
         name, kind = call["target"].rsplit(".", 1)[-1], call["as"]
@@ -2051,9 +2208,11 @@ def run_call(call, limit):
     if EFFECTS:
         res["f"] = [list(e) for e in EFFECTS[:20]]
     if TOUCHED:
-        _inside = True
-        left = files_left()
-        _inside = False
+        _set_inside(True)
+        try:
+            left = files_left()
+        finally:
+            _set_inside(False)
         if left:  # a temporary file that is gone again changed nothing
             res["files"] = left
         clear_box()
@@ -2128,8 +2287,7 @@ def enter(cfg):
     BOX = os.path.realpath(cfg["box"])
     os.chdir(BOX)
     os.environ["HOME"] = BOX
-    sys.addaudithook(_audit)
-    close_gaps()
+    _install_wall(BOX)
 
 
 def this_version(path, originals, root):
@@ -2183,7 +2341,7 @@ def load(cfg):
     sys.argv, sys.stdin = Words([path]), io.TextIOWrapper(Typed(), encoding="utf-8")
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         top = name.partition(".")[0]
-        if top in sys.modules or top in sys.builtin_module_names or _is_stdlib(top) \
+        if top in sys.modules or top in sys.builtin_module_names or _is_stdlib(name) \
                 or not all(part.isidentifier() for part in name.split(".")):
             # Same name as something Python already uses: load our file beside it.
             spec = importlib.util.spec_from_file_location("nar_" + re.sub(r"\W", "_", name), path)

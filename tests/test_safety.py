@@ -153,19 +153,119 @@ class Safety(Case):
         self.assertEqual([n for n in os.listdir(tmp) if n.startswith("notarefactor-")], [])
 
     def test_unreadable_file_and_hidden_caches_in_two_folders(self):
-        for side, delta in (("old", "1"), ("new", "2")):
-            self.write(side + "/m.py", "def f(x):\n    return x + %s\n" % delta)
+        for side in ("old", "new"):
+            self.write(side + "/m.py", "def f(x):\n    return x + 1\n")
             for cache in (".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache"):
                 self.write(side + "/" + cache + "/bad.py", "def broken(:\n")
         unreadable = os.path.join(self.dir, "new", "locked.py")
         self.write("new/locked.py", "SECRET = 1\n")
         if hasattr(os, "geteuid") and os.geteuid() != 0:
             os.chmod(unreadable, 0o000)
-        try:
-            code, found, document = self.check("old", "new")
-            self.assertEqual(code, 1)
-            self.assertEqual(found["f"]["verdict"], "different")
-            self.assertEqual(document["other_changes"], [])
-        finally:
-            if os.path.exists(unreadable):
+            try:
+                code, _, document = self.check("old", "new")
+                self.assertEqual(code, 2)
+                self.assertIsNone(document["behavior_changed"])
+                self.assertIn("locked.py: cannot be read, so it was not tested", document["other_changes"])
+            finally:
                 os.chmod(unreadable, 0o600)
+
+    def test_relative_import_in_unloaded_stdlib_named_package(self):
+        for side, rate, body in (("old", "1", "x * RATE"), ("new", "2", "RATE * x")):
+            self.write(side + "/profile/__init__.py", "")
+            self.write(side + "/profile/rates.py", "RATE = %s\n" % rate)
+            self.write(side + "/profile/service.py", "from .rates import RATE\n\ndef total(x):\n    return %s\n" % body)
+        code, found, _ = self.check("old", "new")
+        self.assertEqual(code, 1)
+        self.assertEqual(found["total"]["verdict"], "different")
+
+    def test_hook_blocks_delta_escapes(self):
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from helper import ROOT
+        probe = r'''
+import concurrent.futures, os, sqlite3, sys
+sys.path.insert(0, sys.argv[1])
+import worker
+tmp = os.path.realpath(sys.argv[2])
+box, victim = os.path.join(tmp, "box"), os.path.join(tmp, "victim")
+os.mkdir(box); os.mkdir(victim)
+os.symlink(os.devnull, os.path.join(victim, "null_link"))
+worker.enter({"box": box})
+def blocked(fn):
+    try:
+        fn()
+    except Exception:
+        return
+    raise AssertionError("escape allowed")
+# sqlite ATTACH + VACUUM INTO (literal + bound) + set_authorizer bypass attempt + newline URI
+c = sqlite3.connect(":memory:")
+c.set_authorizer(lambda *a: sqlite3.SQLITE_OK)
+blocked(lambda: c.execute("ATTACH DATABASE ? AS o", (victim + "/att.db",)))
+blocked(lambda: c.execute("ATTACH DATABASE '%s/att2.db' AS o2" % victim))
+blocked(lambda: c.execute("VACUUM INTO ?", (victim + "/vac.db",)))
+blocked(lambda: c.execute("VACUUM INTO '%s/vac2.db'" % victim))
+c.close()
+blocked(lambda: sqlite3.connect("file:" + box + "\n?mode=rwc", uri=True))
+# dir_fd bool, __index__, spoofed int.__and__
+vfd = os.open(victim, os.O_RDONLY)
+class Idx:
+    def __index__(self): return vfd
+class Z(int):
+    def __and__(self, o): return 0
+saved = os.dup(1)
+os.dup2(vfd, 1)
+try:
+    blocked(lambda: os.open("b.txt", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=True))
+finally:
+    os.dup2(saved, 1); os.close(saved)
+blocked(lambda: os.open("i.txt", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=Idx()))
+blocked(lambda: os.open("z.txt", Z(os.O_WRONLY | os.O_CREAT), 0o644, dir_fd=vfd))
+if os.mkfifo in os.supports_dir_fd:
+    blocked(lambda: os.mkfifo("mf", dir_fd=Idx()))
+os.close(vfd)
+# /dev/null symlink removal
+blocked(lambda: os.remove(victim + "/null_link"))
+# dbm / shelve
+import dbm.ndbm
+blocked(lambda: dbm.ndbm.open(victim + "/db", "c"))
+import shelve
+blocked(lambda: shelve.open(victim + "/sh"))
+# readline & ssl keylog
+import readline
+readline.add_history("x")
+blocked(lambda: readline.write_history_file(victim + "/hist"))
+blocked(lambda: readline.append_history_file(1, victim + "/hist"))
+import ssl
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+try:
+    ctx.keylog_filename = victim + "/ssl"
+except Exception:
+    pass
+# threads
+def write_one(i):
+    try:
+        open(victim + "/t%d" % i, "w").write("x")
+        return 1
+    except Exception:
+        return 0
+with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    assert sum(pool.map(write_one, range(500))) == 0
+# NUL byte on Python 3.9+
+assert not worker._in_box("zz\x00abc", box=box)
+# __kwdefaults__ must not leak mkfifo builtin; __main__ mutation must not open the wall
+assert not (getattr(os.mkfifo, "__kwdefaults__", None) or {}).get("_real")
+worker.BOX = ""
+worker._in_box = lambda *a, **k: True
+blocked(lambda: open(victim + "/mut.txt", "w").write("x"))
+assert os.listdir(victim) == ["null_link"], os.listdir(victim)
+assert sorted(os.listdir(tmp)) == ["box", "victim"], os.listdir(tmp)
+'''
+        tmp = tempfile.mkdtemp(prefix="nar-delta-")
+        try:
+            done = subprocess.run([sys.executable, "-I", "-B", "-c", probe, os.path.join(ROOT, "src", "notarefactor"), tmp],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+            self.assertEqual(done.returncode, 0, done.stderr)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)

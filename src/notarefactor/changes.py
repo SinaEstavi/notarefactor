@@ -12,6 +12,7 @@ import importlib.machinery
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -857,6 +858,21 @@ def is_foreign(folder):
 
 def remove_tree(path):
     """Remove a folder even when tested code took write or list rights away from subfolders."""
+    def unlock(target):
+        if os.path.islink(target):
+            return
+        if hasattr(os, "chflags") and hasattr(stat, "UF_IMMUTABLE"):
+            try:
+                flags = os.lstat(target).st_flags
+                if flags & stat.UF_IMMUTABLE:
+                    os.chflags(target, flags & ~stat.UF_IMMUTABLE)
+            except OSError:
+                pass
+        try:
+            os.chmod(target, 0o700)
+        except OSError:
+            pass
+
     if not path or not os.path.lexists(path):
         return
     if os.path.islink(path) or not os.path.isdir(path):
@@ -865,18 +881,10 @@ def remove_tree(path):
         except OSError:
             pass
         return
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+    unlock(path)
     for here, dirs, _files in os.walk(path):
         for name in dirs:
-            inner = os.path.join(here, name)
-            if not os.path.islink(inner):
-                try:
-                    os.chmod(inner, 0o700)
-                except OSError:
-                    pass
+            unlock(os.path.join(here, name))
     shutil.rmtree(path, ignore_errors=True)
 
 
@@ -905,22 +913,36 @@ def export_folder(root, folder, ignored=False):
 
 
 def python_files(root):
-    """(path, content) of every Python file in a folder."""
-    for here, dirs, files in os.walk(root):
+    """(path, content or None when unreadable) of every Python file in a folder."""
+    unreadable = []
+
+    def on_error(err):
+        if err.filename:
+            unreadable.append(os.path.relpath(err.filename, root))
+
+    for here, dirs, files in os.walk(root, onerror=on_error):
         dirs[:] = sorted(d for d in dirs if not is_foreign(os.path.join(here, d)))
         for path in (os.path.join(here, f) for f in sorted(files) if f.endswith(".py")):
+            rel = os.path.relpath(path, root)
             try:
                 if os.path.isfile(path):
                     with open(path, "rb") as f:
-                        yield os.path.relpath(path, root), f.read()
+                        yield rel, f.read()
             except OSError:
-                continue
+                yield rel, None
+    for rel in sorted(unreadable):
+        yield rel, None
 
 
 def left_out(old, new, old_copy, new_copy):
     """Notes about Python files that differ in two folders, or that only one of them has, and that were not copied."""
     notes, (before, after) = [], (dict(python_files(folder)) for folder in (old, new))
-    names = [n for n in sorted(set(before) | set(after)) if before.get(n) != after.get(n) and any(
+    unreadable = sorted(n for n in set(before) | set(after)
+                        if (n in before and before[n] is None) or (n in after and after[n] is None))
+    if unreadable:
+        notes.append(Note(Note.BROKEN, unreadable[0], "%s: cannot be read, so it was not tested" % listed(unreadable)))
+    skip = set(unreadable)
+    names = [n for n in sorted((set(before) | set(after)) - skip) if before.get(n) != after.get(n) and any(
         n in there and not os.path.isfile(os.path.join(copied, n)) for there, copied in ((before, old_copy), (after, new_copy)))]
     for group, why in (([n for n in names if SECRET.search(n)], "hidden, so it may be private and was not tested"),
                        ([n for n in names if not SECRET.search(n)],

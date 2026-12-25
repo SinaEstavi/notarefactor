@@ -1278,7 +1278,8 @@ class Search:
         if found[0] <= 2 and any(compare(*row) and not compare(*other) for row, other in zip(rounds[0], others)):
             self.chance = True  # the new code answers one thing or another, and sometimes the old one
             return None
-        if found[0] <= 2 and (today is None or compare(*today) is None):
+        if found[0] <= 2 and (today is None or (kind not in ("hang", "hangs", "crashes") and {today[0]["k"], today[1]["k"]} & {"hang", "crash"})
+                              or compare(*today) is None):
             # They agree once the pretended clock shows the real time: one of them reads a clock
             # that cannot be replaced (the time stamp of a file, a clock inside a C library).
             self.chance = True
