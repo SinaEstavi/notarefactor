@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+import traceback
 
 from . import __version__, changes, engine, report
 
@@ -19,10 +20,11 @@ examples:
                                      same code, two environments (a dependency or Python upgrade)
 
 exit codes:
-  0  no difference found in the functions that could be tested
+  0  no difference found in what could be tested (read the rest of the report all the same)
   1  at least one function behaves differently
-  2  nothing could be settled, a changed file cannot be parsed, or the command was wrong
-  (--strict: 1 as well when any function could not be settled)
+  2  nothing could be settled, a changed file could not be looked at, a removed name is still imported
+     by another file, or the command was wrong
+  (--strict: 1 as well when anything is open: not settled, not tested, removed or renamed)
 """
 
 
@@ -47,7 +49,7 @@ def parser():
                    help="only this function, method or file (repeatable, * allowed)")
     p.add_argument("--all", action="append", default=[], metavar="FILE",
                    help="test every function in FILE, changed or not (for comparing two environments)")
-    p.add_argument("--ignored", action="store_true", help="also compare a folder that git ignores as a whole (it may hold private files)")
+    p.add_argument("--ignored", action="store_true", help="for two folders: also what git ignores there (it may hold private files)")
     p.add_argument("--runs", type=budget(int), default=2000, help="inputs per function (default 2000)")
     p.add_argument("--seconds", type=budget(float), default=6, help="time limit per function (default 6)")
     p.add_argument("--seed", type=int, default=0, help="change it to explore other inputs")
@@ -60,7 +62,7 @@ def parser():
     out.add_argument("--markdown", action="store_true", help="a block for a pull request")
     p.add_argument("--write-tests", metavar="FILE", help="save the counterexamples as pytest tests in a new file")
     p.add_argument("--overwrite", action="store_true", help="let --write-tests replace a file that exists")
-    p.add_argument("--strict", action="store_true", help="also exit 1 for internal changes and unsettled functions")
+    p.add_argument("--strict", action="store_true", help="exit 0 only if everything that changed was compared and is the same")
     p.add_argument("--no-sandbox", action="store_true",
                    help="do not use the operating system's sandbox (leaves only the checks inside Python)")
     p.add_argument("--version", action="version", version="notarefactor " + __version__)
@@ -130,20 +132,20 @@ def two_files(args, folder):
 
 
 def two_folders(args, folder):
-    """old/ new/: every Python file that exists in both and differs. Works on copies, see export_folder."""
+    """old/ new/: every Python file that differs or exists only once. Works on copies, see export_folder."""
     roots, files = [os.path.join(folder, label, "project") for label in "ab"], []
-    for source, root in zip((args.base, args.head), roots):
-        changes.export_folder(os.path.realpath(source), root, args.ignored)
-    for folder, dirs, names in os.walk(roots[1]):
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
-        for name in sorted(names):
-            path = os.path.relpath(os.path.join(folder, name), roots[1])
-            twin = os.path.join(roots[0], path)
-            if name.endswith(".py") and os.path.isfile(twin):
-                with open(twin, "rb") as a, open(os.path.join(roots[1], path), "rb") as b:
-                    if a.read() != b.read():
-                        files.append((path, path))
-    return roots[0], roots[1], files, args.only, "%s against %s" % (args.head, args.base)
+    sources = [os.path.realpath(p) for p in (args.base, args.head)]
+    for source, root in zip(sources, roots):
+        changes.export_folder(source, root, args.ignored)
+    left = changes.left_out(*sources, *roots)
+    old, new = (dict(changes.python_files(root)) for root in roots)
+    for path in sorted(set(old) | set(new)):
+        if path in old and path in new:
+            if old[path] != new[path]:
+                files.append((path, path))
+        elif not os.path.lexists(os.path.join(sources[path in old], path)):  # otherwise git left it out, see left_out
+            files.append((path if path in old else None, path if path in new else None))
+    return roots[0], roots[1], files, args.only, "%s against %s" % (args.head, args.base), left
 
 
 def named_files(args, root, snapshot):
@@ -182,6 +184,7 @@ def from_git(args, folder):
         changes.export(root, head, new_root)
     else:
         changes.export_working_tree(root, new_root)
+        changes.unpack_lfs(old_root, new_root)
     if args.all:
         files = named_files(args, root, new_root)
     else:
@@ -192,22 +195,23 @@ def from_git(args, folder):
 def run(args):
     if args.write_tests:
         check_target(args)
-    folder = os.path.realpath(tempfile.mkdtemp(prefix="notarefactor-"))
+    folder, left, named, git = os.path.realpath(tempfile.mkdtemp(prefix="notarefactor-")), [], False, False
     try:
         if args.base and args.head and args.base.partition(":")[0].endswith(".py"):
             old_root, new_root, files, only, against = two_files(args, folder)
-            root = os.getcwd()
+            root, named = os.getcwd(), True
         elif args.base and args.head and os.path.isdir(args.base) and os.path.isdir(args.head):
-            old_root, new_root, files, only, against = two_folders(args, folder)
+            old_root, new_root, files, only, against, left = two_folders(args, folder)
             root = os.getcwd()
         else:
             old_root, new_root, files, only, against, root = from_git(args, folder)
+            git = True
         old_python, new_python = (interpreter(p or args.python or find_python(root))
                                   for p in (args.old_python, args.new_python))
         options = engine.Options(runs=args.runs, seconds=args.seconds, seed=args.seed, jobs=args.jobs,
                                  old_python=old_python, new_python=new_python,
-                                 sandbox=not args.no_sandbox)
-        units, notes = changes.plan(old_root, new_root, files, only, everything=bool(args.all))
+                                 sandbox=not args.no_sandbox, project=os.path.realpath(root) if git else None)
+        units, notes = changes.plan(old_root, new_root, files, only, everything=bool(args.all), named=named)
         loud = not (args.json or args.markdown) and sys.stderr.isatty()
         todo = sum(1 for u in units if not u.same_code)
         done = []
@@ -227,29 +231,43 @@ def run(args):
         if args.write_tests:
             text = report.tests(results, lambda pieces: engine.try_tests(old_root, new_root, results, pieces, options))
             saved = write_tests(args.write_tests, text, args.overwrite)
-        return results, notes, against, wall, saved
+        return results, left + notes, against, wall, saved
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def exit_code(results, strict=False):
+def exit_code(results, notes, strict=False):
     verdicts = {r.verdict for r in results}
-    if engine.DIFFERENT in verdicts or strict and verdicts & {engine.INTERNAL, engine.WEAK, engine.UNTESTED}:
+    if engine.DIFFERENT in verdicts:
         return 1
-    if verdicts and verdicts <= {engine.WEAK, engine.UNTESTED}:
+    open_ = verdicts & {engine.WEAK, engine.UNTESTED} or report.not_tested(notes)
+    if strict and (open_ or engine.INTERNAL in verdicts or report.news(notes)):
+        return 1
+    # A file that could not even be looked at is never fine, and neither is a missing name that another file imports.
+    # Otherwise it is enough that something was settled.
+    if any(mark in n for n in notes for mark in (changes.UNPARSED, changes.LEFT_OUT, changes.STILL_USED)) or open_ and not verdicts & {engine.SAME, engine.INTERNAL}:
         return 2
     return 0
 
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")  # a terminal that knows only ASCII is no reason to stop
     try:
-        results, notes, against, wall, saved = run(args)
+        return tell(args, *run(args))
     except changes.UserError as e:
         print("notarefactor: %s" % e, file=sys.stderr)
-        return 2
     except KeyboardInterrupt:
         return 130
+    except Exception:  # exit code 1 would say that the behaviour changed
+        traceback.print_exc()
+        print("notarefactor: this is a mistake in notarefactor itself, so nothing was settled.", file=sys.stderr)
+    return 2
+
+
+def tell(args, results, notes, against, wall, saved):
     if args.json:
         print(json.dumps(dict(report.as_dict(results, notes, against), sandbox=wall), indent=2, ensure_ascii=False))
     elif args.markdown:
@@ -257,7 +275,4 @@ def main(argv=None):
     else:
         print("Comparing %s.\n" % against)
         print(report.text(results, notes, report.wants_color(sys.stdout)))
-    if not saved:
-        return 2
-    code = exit_code(results, args.strict)
-    return 2 if code == 0 and any(changes.UNPARSED in n for n in notes) else code
+    return exit_code(results, notes, args.strict) if saved else 2

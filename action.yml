@@ -13,7 +13,7 @@ runs:
         BASE: ${{ inputs.base }}
         PROJECT_PYTHON: ${{ inputs.python }}
         MORE: ${{ inputs.args }}
-        PYTHONPATH_TOOL: ${{ github.action_path }}/src
+        TOOL: ${{ github.action_path }}/src
       run: |
         work=$(mktemp -d "${RUNNER_TEMP:?}/notarefactor.XXXXXXXX")
         trap 'rm -rf "$work"' EXIT
@@ -22,8 +22,10 @@ runs:
         for arg in "${args[@]}"; do
           if [[ $arg == --w* ]]; then echo "::error title=notarefactor::The action writes nothing into your checkout, so it cannot take --write-tests."; exit 2; fi
         done
+        # -I and a path of our own: a json.py or a notarefactor folder in the checkout must not run in place of ours.
+        start='import sys; sys.path.insert(0, sys.argv.pop(1)); from notarefactor.cli import main; sys.exit(main())'
         code=0
-        PYTHONPATH="$PYTHONPATH_TOOL" python3 -m notarefactor "$BASE...HEAD" --python "$PROJECT_PYTHON" \
+        python3 -I -B -c "$start" "$TOOL" "$BASE...HEAD" --python "$PROJECT_PYTHON" \
           --markdown "${args[@]}" > "$work/report" 2> "$work/errors" || code=$?
         cat "$work/report" "$work/errors"
         cat "$work/report" >> "$GITHUB_STEP_SUMMARY"

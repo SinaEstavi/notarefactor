@@ -20,10 +20,9 @@ class Copies(Case):
         self.write("old/m.py", "def f(): return 1")
         self.write("new/m.py", "def f(): return 2")
         done = self.tool("old", "new")
-        self.assertEqual((done.returncode, done.stdout), (2, ""))
-        self.assertIn("private", done.stderr)
-        self.assertIn("--ignored", done.stderr)
-        self.assertEqual(len(done.stderr.splitlines()), 1)
+        self.assertEqual((done.returncode, done.stderr), (2, ""))
+        self.assertIn("m.py: git leaves it out, so it may be private and was not tested. Add --ignored", done.stdout)
+        self.assertNotIn("return 2", done.stdout)
         self.assertEqual(self.tool("old", "new", "--ignored").returncode, 1)
 
     def test_file_modes(self):
@@ -69,8 +68,9 @@ class Decorators(Case):
         new = new.replace("x + 1", "1 + x").replace("before", "after")
         _, found, _ = self.compare(old, new)
         self.assertEqual(found["unchanged"]["verdict"], "same")
-        for name, a, b in (("alias", "FIRST", "SECOND"), ("named", "13", "17"), ("kw", "times=3", "times=5"), ("order", "one", "two"),
-                           ("long_arg", "tag", "tag"), ("A.method", "13", "17"), ("B.method", "before", "after")):
+        for name, a, b in (("alias", "FIRST", "SECOND"), ("named", "FACTOR", "changed"), ("kw", "times=3", "times=5"),
+                           ("order", "decorators", "another order"), ("long_arg", "tag", "tag"), ("A.method", "FACTOR", "changed"),
+                           ("B.method", "before", "after")):
             with self.subTest(name=name):
                 self.assertIn(name, found)
                 self.assertEqual(found[name]["verdict"], "weak")
@@ -83,7 +83,7 @@ class Decorators(Case):
         old = "import absent_pkg\n\n@absent_pkg.tag(1)\nclass A:\n    def one(self, x):\n        return x + 1\n\n    def two(self, x):\n        return x * 2\n"
         _, found, _ = self.compare(old, old.replace("tag(1)", "tag(2)").replace("x + 1", "x + 2"))
         self.assertEqual({n: (f["verdict"], f["reason"]) for n, f in found.items()},
-                         {"A.one": ("different", "changed"), "A.two": ("weak", "class decorator")})
+                         {"A.one": ("different", "changed"), "A.two": ("weak", "decorator or class line")})
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash")
@@ -99,7 +99,7 @@ class Action(Case):
         existing.write_text("keep")
         summary = Path(self.dir, "summary")
         env = dict(os.environ, PATH=self.dir + os.pathsep + os.environ["PATH"], BASE="main", PROJECT_PYTHON="python",
-                   MORE="", PYTHONPATH_TOOL="src", RUNNER_TEMP=str(runner), GITHUB_STEP_SUMMARY=str(summary))
+                   MORE="", TOOL="src", RUNNER_TEMP=str(runner), GITHUB_STEP_SUMMARY=str(summary))
         for code in (0, 1, 2, 7):
             with self.subTest(code=code):
                 summary.write_text("")
@@ -115,7 +115,7 @@ class Action(Case):
     def test_arguments_on_several_lines_and_no_tests_in_the_checkout(self):
         step = self.write("step.sh", Path(ROOT, "action.yml").read_text().split("      run: |\n", 1)[1])
         os.chmod(self.write("python3", "#!/bin/sh\necho report\nprintf '[%s]' \"$@\" >&2\n"), 0o755)
-        env = dict(os.environ, PATH=self.dir + os.pathsep + os.environ["PATH"], BASE="main", PROJECT_PYTHON="python", PYTHONPATH_TOOL="src",
+        env = dict(os.environ, PATH=self.dir + os.pathsep + os.environ["PATH"], BASE="main", PROJECT_PYTHON="python", TOOL="src",
                    RUNNER_TEMP=self.dir, GITHUB_STEP_SUMMARY=os.path.join(self.dir, "summary"))
         for more, code, said in (("--strict\n--only  a*b\n", 0, "[--strict][--only][a*b]"), ("", 0, "[--markdown]"), ("--wri x.py", 2, "--write-tests")):
             done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", step], env=dict(env, MORE=more), cwd=self.dir,

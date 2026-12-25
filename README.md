@@ -46,7 +46,7 @@ in both interpreters.
 
 | Call | Python 3.13.2 | Python 3.14.6 |
 | --- | --- | --- |
-| `TextWrapper(width=3).wrap('aa\na1a0')` | `['aa ', 'a1a', '0']` | `['aa', 'a1a', '0']` |
+| `TextWrapper(width=3).wrap('a1\naaa0')` | `['a1 ', 'aaa', '0']` | `['a1', 'aaa', '0']` |
 | `textwrap.dedent('\xa0')` | `'\xa0'` | `''` |
 | `urllib.parse.urldefrag('http:#')` | url is `'http://'` | url is `'http:'` |
 | `urllib.parse.urljoin('#', '#')` | `''` | `'#'` |
@@ -55,10 +55,10 @@ in both interpreters.
 | `fnmatch.translate('*.py')` | ends in `\Z` | ends in `\z` |
 
 The first one comes from a one-line change that also caused
-[gh-140627](https://github.com/python/cpython/issues/140627). A user ran into that and reported it by hand; in the words
-of a core developer, "This corner case was not foreseen." Most of the others look intended. That is the point: the list is
-what an upgrade means for *behaviour*, whether or not someone remembered to write it down. (`wrap` needed `--seconds 20`,
-the rest came up within 3 seconds per function.)
+[gh-140627](https://github.com/python/cpython/issues/140627). A user ran into that and reported it by hand. "This corner case
+was not foreseen", a core developer answered, and took the old answer for the bug. Most of the others look intended. That is
+the point: the list is what an upgrade means for *behaviour*, whether or not someone remembered to write it down. (`wrap`
+needed `--seconds 20`, the rest came up within 3 seconds per function.)
 
 Package upgrades work the same way: give it two folders. Between `idna` 3.10 and 3.22 it reports, among others:
 
@@ -93,8 +93,8 @@ tests that hold the old behaviour. Each of those tests is run first: it is only 
 version and fails on the new one. Without such a test no file is written, and a file that exists is only replaced
 if you add `--overwrite`.
 
-In GitHub Actions the report goes to the job summary, and the step fails on every exit code but 0: changed behaviour (1),
-nothing settled (2), or a command that broke. If you only want the report, add `continue-on-error: true` to the step.
+In GitHub Actions the report goes to the job summary, and the step fails on every exit code but 0 (the list is
+[below](#reading-the-answer)). If you only want the report, add `continue-on-error: true` to the step.
 The action writes nothing into your checkout, so it does not take `--write-tests`.
 
 ```yaml
@@ -106,14 +106,16 @@ The action writes nothing into your checkout, so it does not take `--write-tests
 ## How it works
 
 1. **Pair.** Git gives the old and new files. Functions that differ only in comments, hints, docstrings or local
-   names are skipped. Functions that call a changed helper are included, and a moved function is followed.
+   names are skipped. Functions that use something of the same file that changed, came or went are included: a private
+   helper, a constant, a decorator, a method of a base class. A moved function is followed.
 2. **Guess.** Your code says what it wants: `row["price"] * 2` needs a mapping with a numeric `price`. Hints and
    defaults are used when they exist, and so are the literal arguments in your tests, docs and README.
 3. **Run.** Each version runs in its own process with the same clock, the same random numbers and the same input.
 4. **Aim.** Small probes report which branches ran and which values were compared. If the code asks `total > 500`,
    the next input has a total of 500.
-5. **Compare** the result, the exception, changed arguments, public state, printed output, attempted side effects, and
-   for objects, what the next call returns.
+5. **Compare** the result, the exception and what it tells a program (a status, an exit code), changed arguments, public
+   state, the module's own variables, printed output, attempted side effects, and for objects, what the next call returns.
+   A coroutine is awaited, an iterator is read, a context manager is entered, and a returned function is called.
 6. **Shrink and confirm.** The input is cut down, then repeated in fresh processes with other hash seeds, another clock
    and other random numbers. If it does not hold every time, it is not reported.
 
@@ -124,9 +126,18 @@ The action writes nothing into your checkout, so it does not take `--write-tests
 | `NOT A REFACTOR` | Here is a call that behaves differently. |
 | `no difference found` | Evidence, not proof. The number of runs and branches is shown. |
 | `internal change` | A private helper differs, but the functions that use it do not. |
-| `not enough evidence`, `not tested` | It could not build good enough inputs, and it says why. |
+| `not enough evidence`, `not tested` | It could not build good enough inputs, or a call cannot show what changed. It says why. |
 
-Exit codes: `0` nothing found, `1` behaviour changed, `2` nothing settled or wrong usage.
+Not everything that changed is a function that can be called. The rest is named below the functions: code at the top of a
+file, a new order of fields, a constant that nothing here uses, a function or parameter that was removed or renamed, a file
+that cannot be parsed. In `--json`, `behavior_changed` is `true` when a difference was found, `false` when everything was
+compared and nothing differed, and `null` when something is still open.
+
+| Exit code | |
+| --- | --- |
+| `0` | No difference found in what could be tested. Read the rest of the report all the same. |
+| `1` | A function behaves differently. With `--strict` also: something could not be settled, was removed or was renamed. |
+| `2` | Nothing could be settled, a changed file could not be looked at, a name was removed that another file still imports, or the command was wrong. |
 
 A difference is not always a bug. Sometimes it is the reason for the change. Then the counterexample is the sentence
 your pull request was missing.
@@ -139,18 +150,18 @@ was drawn once, after the last change to the search, and was not used to tune it
 
 | Edit | Functions | Reported as different | "Not enough evidence" | "No difference found" |
 | --- | --- | --- | --- | --- |
-| One planted bug, 46 modules that work on ordinary data | 100 | **70** | 14 | 16 |
-| One planted bug, 17 modules that work on syntax trees, frames and archives | 30 | **14** | 12 | 4 |
-| An edit that cannot change behaviour | 100 | **0** | 11 | 89 |
+| One planted bug, 46 modules that work on ordinary data | 100 | **76** | 13 | 11 |
+| One planted bug, 17 modules that work on syntax trees, frames and archives | 30 | **16** | 10 | 4 |
+| An edit that cannot change behaviour | 100 | **0** | 17 | 83 |
 
-Read the last column of the first row as the honest price: about one planted bug in six got past it. Some of those cannot be
-seen from outside at all, and we did not count how many. When it did find one, the confirmed counterexample took 1.9 seconds
-in the middle case and 2.8 seconds or less in nine of ten (a busy Apple M5 Max, Python 3.14, 2 seconds of search per function).
+Read the last column of the first row as the honest price: about one planted bug in nine got past it. Some of those cannot be
+seen from outside at all, and we did not count how many. When it did find one, the confirmed counterexample took 1.2 seconds
+in the middle case and 2.3 seconds or less in nine of ten (a busy Apple M5 Max, Python 3.14, 2 seconds of search per function).
 
 ```sh
-python benchmarks/mutants.py --count 100 --seed 303
-python benchmarks/mutants.py --count 30 --seed 303 --population language
-python benchmarks/mutants.py --count 100 --seed 303 --controls
+python benchmarks/mutants.py --count 100 --seed 404
+python benchmarks/mutants.py --count 30 --seed 404 --population language
+python benchmarks/mutants.py --count 100 --seed 404 --controls
 ```
 
 ## Safety
@@ -163,11 +174,11 @@ processes, but does not stop a new process from starting. You are told when ther
 
 The functions run on a copy. A commit gives its tracked files, all of them, so also a tracked `.env`. The working tree, or a
 folder inside a repository, adds new files, but not what git ignores and nothing hidden or named like a key (`*.pem`,
-`id_rsa`). A folder that git ignores as a whole may be private: the command stops there, unless you add `--ignored`. Then,
-and outside a repository, only the names decide.
+`id_rsa`). A Python file that differs and that git ignores may be private: it is named, not compared, unless you add
+`--ignored`. Then, and outside a repository, only the names decide.
 
-Reading is not blocked: code that opens a path such as `~/.aws/credentials` can read it, and the value can end up in the
-report. So look at a report before you share it.
+Reading is not blocked. `~` leads to the throw-away folder, but code that opens `/Users/you/.aws/credentials` by its full path
+can read it, and the value can end up in the report. So look at a report before you share it.
 Environment variables are not passed on, apart from a short list such as `PATH`.
 
 This protects you from ordinary code doing its ordinary job. It is not a jail for hostile code.
@@ -175,12 +186,18 @@ This protects you from ordinary code doing its ordinary job. It is not a jail fo
 
 ## Limits
 
-- Python 3.9 or newer, on macOS or Linux. Windows is untested.
+- Python 3.9 or newer, on macOS or Linux. Windows is untested. Only Python files are looked at.
 - It finds differences. It never proves that there are none.
 - Functions that need a database, a live service, a framework request or a large object graph usually end as
   `not enough evidence`. The tool says so instead of guessing.
-- Speed and memory use are not compared, and neither are log lines, warnings or the wording of errors. The last three
-  are mentioned as details.
+- A change is followed inside its own file, not into the files that import it. What a decorator or a base class from another
+  package sets up elsewhere (a route, a limit) cannot be seen from a call: when one of those changes, the answer is
+  `not enough evidence`.
+- Inputs are arguments and the state of the object. The contents of files, environment variables and other modules are not
+  varied.
+- Removed or renamed functions, parameters and fields are listed, not judged: whether someone needs them, you know better.
+- Speed and memory use are not compared. Log lines, warnings, the wording of errors, waiting times, and whether you get the
+  same object or a copy of it are mentioned as details.
 - `1` and `1.0`, a list and a tuple, or two floats that agree to about ten digits count as the same value, again with a note.
 
 ## Related work

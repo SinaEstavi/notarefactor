@@ -9,26 +9,31 @@ notarefactor imports your changed modules and calls their functions. Treat it li
 - Each version runs in a process of its own, on a copy of the code. See "What is copied".
 - Inside Python, an audit hook refuses writes outside a throw-away folder, new processes, signals and connections.
   Around it, the operating system refuses part of the same things. See "Who refuses what".
-- Reading is allowed. A tested function can read every file your account can read if it knows the path, such as
-  `~/.aws/credentials`, and what it returns is printed in the report. Look at a report before you paste it in public.
-- Only a few environment variables are passed on (`PATH`, `HOME`, locale, `VIRTUAL_ENV`, `PYTHONPATH` and similar).
+- Reading is allowed. A tested function can read every file your account can read if it knows the full path, and what it
+  returns is printed in the report. Look at a report before you paste it in public.
+- `HOME` is the throw-away folder while the code runs, so `~/.aws/credentials` leads nowhere. The full path does not.
+- Only a few environment variables are passed on (`PATH`, the locale, `VIRTUAL_ENV` and similar). The code can ask for others,
+  and the report says when the two versions ask for different ones. `PYTHONPATH` is used, and a folder of the project in it
+  means the copy of the version under test.
 
 ## What is copied
 
 - **Commits and branches**: every tracked file, also a tracked `.env`.
 - **The working tree and `--all`**: tracked files, and new files that git does not ignore. New files are left out as well when
   they are hidden or named like a key (see below), unless they are Python files.
-- **Two folders inside a repository**: the same rule. When git ignores everything in a folder, it may be private: the command
-  stops with exit code 2, unless you add `--ignored`.
+- **Two folders inside a repository**: the same rule. A Python file that differs but that git ignores may be private: the
+  report names it and says that it was not tested, and the exit code is 2, unless you add `--ignored`.
 - **Two folders outside a repository**, without git installed, or with `--ignored`: only names decide. Everything is copied
   except `__pycache__`, hidden files and folders (`.env`, `.netrc`, `.aws`, `.ssh` and every other name that starts with a dot),
   `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`, and names like `id_rsa` or `id_work`. A password in a file
   with another name is copied.
 - **Two files**: these two files only.
 - Regular files keep their executable bit (755 or 644). Links that lead out of the copy are removed.
+- For a file in Git LFS a commit holds only a checksum. If your working tree has exactly that file, it is used. Nothing is
+  downloaded.
 
 The GitHub action keeps its files in a folder of its own under `$RUNNER_TEMP`, removes it at the end, and writes nothing into
-your checkout.
+your checkout. It starts without the checkout on Python's path, so a `json.py` in there does not run in place of Python's own.
 
 ## Who refuses what
 

@@ -8,5 +8,6 @@
   "requires": { "python": ">=3.9", "git": true, "network": false, "apiKey": false, "configuration": false },
   "outputs": ["text", "json", "markdown", "pytest"],
   "verdicts": ["different", "same", "internal", "identical", "weak", "untested"],
-  "exitCodes": { "0": "no difference found", "1": "behaviour changed", "2": "nothing settled, or wrong usage" }
+  "behavior_changed": { "true": "a difference was found", "false": "everything that changed was compared and nothing differed", "null": "something is still open, see other_changes and the verdicts weak and untested" },
+  "exitCodes": { "0": "no difference found in what could be tested", "1": "behaviour changed", "2": "nothing settled, a file that could not be looked at, a removed name that is still imported, or wrong usage" }
 }

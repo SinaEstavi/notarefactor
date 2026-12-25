@@ -175,7 +175,7 @@ class Action(Case):
         os.chmod(os.path.join(self.dir, "bin", "python3"), 0o755)
         self.write("summary.md", "")
         env = dict(os.environ, PATH=os.path.join(self.dir, "bin") + os.pathsep + os.environ["PATH"], BASE="main",
-                   PROJECT_PYTHON="python3", MORE="", RUNNER_TEMP=self.dir, PYTHONPATH_TOOL="src",
+                   PROJECT_PYTHON="python3", MORE="", RUNNER_TEMP=self.dir, TOOL="src",
                    GITHUB_STEP_SUMMARY=os.path.join(self.dir, "summary.md"))
         done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", self.write("step.sh", script)], cwd=self.dir,
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")

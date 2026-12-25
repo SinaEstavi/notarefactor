@@ -3,7 +3,7 @@ import ast
 import os
 import re
 
-from . import __version__
+from . import __version__, changes
 from .engine import DIFFERENT, IDENTICAL, INTERNAL, SAME, UNTESTED, WEAK
 
 URL = "https://github.com/SinaEstavi/notarefactor"
@@ -29,7 +29,19 @@ def tally(results):
     return count
 
 
-def summary(results):
+def not_tested(notes):
+    """The notes about something that changed and was not tested."""
+    return [n for n in notes if changes.NOT_TESTED in n]
+
+
+def news(notes):
+    """The notes that a caller of the changed code should know about: also what was removed or renamed."""
+    return [n for n in notes if changes.TEST_CODE not in n]
+
+
+def summary(results, notes):
+    if not results:
+        return "Nothing was tested." if not_tested(notes) else "No changed Python functions to compare."
     n = tally(results)
     parts = []
     if n.get(DIFFERENT):
@@ -43,6 +55,8 @@ def summary(results):
     left = n.get(WEAK, 0) + n.get(UNTESTED, 0)
     if left:
         parts.append("%d not settled" % left)
+    if not_tested(notes):
+        parts.append("and more changed that was not tested")
     return ", ".join(parts) + "."
 
 
@@ -72,7 +86,7 @@ def text(results, notes, color=False):
             lines += ["    %s: %s" % (label, e.call), "      before  " + indent(e.before),
                       "      after   " + indent(e.after)]
     lines += [""] + ["  " + n for n in notes] + ([""] if notes else [])
-    lines.append(paint("1", summary(results)) if results else "No changed Python functions to compare.")
+    lines.append(paint("1", summary(results, notes)))
     return "\n".join(lines).lstrip("\n")
 
 
@@ -81,12 +95,14 @@ def indent(s):
 
 
 def as_dict(results, notes, against):
+    left = news(notes) or any(r.verdict in (WEAK, UNTESTED) for r in results)
     def example(e):
         return {"call": e.call, "before": e.before, "after": e.after, "kind": e.kind, "level": e.level}
     return {
         "tool": "notarefactor", "version": __version__, "schema": 1, "against": against,
-        "behavior_changed": any(r.verdict == DIFFERENT for r in results),
-        "summary": summary(results) if results else "No changed Python functions to compare.",
+        # null: no difference was found, but some functions are not settled, or other_changes names something
+        "behavior_changed": True if any(r.verdict == DIFFERENT for r in results) else None if left else False,
+        "summary": summary(results, notes),
         "functions": [{
             "file": r.unit.new.file, "line": r.unit.new.node.lineno, "function": r.unit.name,
             "verdict": r.verdict, "reason": r.unit.reason, "why": r.why, "runs": r.runs,
@@ -103,8 +119,9 @@ def markdown(results, notes, against):
     checked = [r for r in results if r.verdict in (SAME, DIFFERENT)]
     runs = sum(r.runs for r in results)
     out = ["### " + ("This is not a refactor" if bad else "Behaviour check"), ""]
-    out.append("%s [notarefactor](%s) ran the old and new versions of %s side by side on %s (%s)." % (
-        summary(results), URL, plural(len(checked), "changed function"), plural(runs, "input"), against))
+    ran = "ran the old and new versions of %s side by side on %s" % (plural(len(checked), "changed function"), plural(runs, "input")) \
+        if checked else "looked at the changes"
+    out.append("%s [notarefactor](%s) %s (%s)." % (summary(results, notes), URL, ran, against))
     for r in bad:
         out += ["", "**`%s`** in `%s`" % (r.unit.name, r.unit.new.file), "", "```python"]
         for i, e in enumerate([r.example] + r.more):

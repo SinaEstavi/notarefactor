@@ -519,7 +519,7 @@ class Reader(ast.NodeVisitor):
                 first.vote("list" if module == "statistics" else "num", 2)
             elif module in ("os", "path", "shutil", "Path") and first is not None:
                 first.vote("str", 2)
-            elif base is None:
+            elif base is None or module in ("self", "cls"):
                 self.follow(func.attr, node, shapes, method=True)
         elif isinstance(func, ast.Name):
             base = self.env.get(func.id)

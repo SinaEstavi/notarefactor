@@ -2,15 +2,29 @@
 import ast
 import copy
 import dataclasses
+import difflib
 import fnmatch
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 
-SKIP_FILES = re.compile(r"(^|/)(tests?|testing|docs?|examples?|migrations|node_modules|\.venv|venv)/"
-                        r"|(^|/)(test_[^/]*|[^/]*_test|conftest|setup|noxfile|tasks|__main__)\.py$")
+TESTS = re.compile(r"(^|/)(tests?|node_modules|\.venv|venv)/|(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$")
+PROGRAMS = re.compile(r"(^|/)(setup|__main__)\.py$")
+NOT_TESTED = "not tested"  # a note with these words counts as something that was not settled
+TEST_CODE = "test code, not compared"
+ELSEWHERE = "now defined another way"  # by an import, an assignment, a decorator such as @dataclass, or a base class
 UNPARSED = "cannot be parsed, so it was not tested"
+STILL_USED = "still uses it"
+LEFT_OUT = "git leaves it out, so it may be private and was not tested. Add --ignored to compare it."
+# What these decorators and base classes do shows when the function is called. Others may also set up something
+# elsewhere, such as a route or a limit, and nobody would see that from a call.
+IMPORTS = ("import ", "from ")
+FUNCTION = (ast.FunctionDef, ast.AsyncFunctionDef)
+CHANGERS = {"append", "appendleft", "add", "update", "setdefault", "pop", "popleft", "popitem", "clear", "extend", "insert", "remove",
+            "discard", "sort", "reverse"}
+PLAIN = re.compile(r"(import|from) (functools|dataclasses|contextlib|abc|collections|numbers|typing|typing_extensions|enum)\b")
 # Hidden files and folders, and names that usually belong to a key. Python files are code, whatever they are called.
 SECRET = re.compile(r"(^|/)(\.[^/]*(/|$)|[^/]*\.(pem|key|p12|pfx|jks|keystore|kdbx)$"
                     r"|(id_[^./]*|id_(rsa|dsa|ecdsa|ed25519)[^/]*)(?<!\.py)$)", re.I)
@@ -18,6 +32,10 @@ SECRET = re.compile(r"(^|/)(\.[^/]*(/|$)|[^/]*\.(pem|key|p12|pfx|jks|keystore|kd
 
 class UserError(Exception):
     """A problem the person can fix; shown without a traceback."""
+
+
+class NoGit(UserError):
+    pass
 
 
 @dataclasses.dataclass
@@ -35,8 +53,9 @@ class Place:
 class Unit:
     old: Place
     new: Place
-    reason: str = "changed"   # changed | moved | now inherited | class decorator | uses NAME | calls NAME
+    reason: str = "changed"   # changed | moved | now inherited | decorator or class line | uses NAME | calls NAME
     same_code: bool = False
+    above: str = ""           # what changed above it that a call may not show, in words
 
     @property
     def name(self):
@@ -55,14 +74,23 @@ class Source:
         self.file, self.text = file, text
         self.tree = ast.parse(text, file)
         self.functions, self.globals, self.attrs, self.constants, self.bases = {}, {}, {}, {}, {}
-        self.decorators = {}
+        self.classes, self.defined, self.loose = {}, {}, []
+        self.definitions = {}  # {name: every function of that name}, also a setter or the one after "else:"
+        self._define(self.tree, "")
         self._walk(self.tree.body, "")
         for node in self.tree.body:
+            if isinstance(node, ast.If) and uses(node.test, {"__name__"}):  # nobody who imports the file gets to see this
+                self.loose.append(_meaning(node))
+                continue
             self._bindings(node)
+            for name in _bound(node):
+                self.defined.setdefault(name, []).append(node)
+        # `def _` is how registered variants are written, one after the other: the last one is not "the" function.
+        self.functions = {q: n for q, n in self.functions.items() if n.name != "_"}
 
     def _walk(self, body, prefix):
         for node in body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, FUNCTION):
                 marks = {_last_name(d) for d in node.decorator_list}
                 if "overload" in marks:
                     continue
@@ -71,30 +99,126 @@ class Source:
                     continue
                 self.functions[prefix + node.name] = node
             elif isinstance(node, ast.ClassDef):
-                self.decorators[prefix + node.name] = node.decorator_list
+                self.classes[prefix + node.name] = node
                 self._walk(node.body, prefix + node.name + ".")
                 self.bases[prefix + node.name] = [_last_name(b) for b in node.bases]
                 for item in node.body:
                     if isinstance(item, (ast.Assign, ast.AnnAssign)):
-                        for name in _stored(item):
-                            self.attrs[prefix + node.name + "." + name] = dump(item)
-                self.attrs[prefix + node.name + ".(bases)"] = \
-                    "".join(dump(b) for b in node.bases + node.decorator_list)
+                        for name in _bound(item):  # a hint can matter to a decorator or a base class
+                            self.attrs[prefix + node.name + "." + name] = \
+                                dump(item) if node.decorator_list or node.bases else _meaning(item)
             elif isinstance(node, (ast.If, ast.Try)):
                 self._walk(node.body, prefix)
 
-    def inherited(self, qual):
-        """The definition a class gets from its bases in this file, for a method it does not define."""
+    def _define(self, owner, prefix):
+        for node in ast.iter_child_nodes(owner):
+            if isinstance(node, FUNCTION):
+                if "overload" not in map(_last_name, node.decorator_list):
+                    self.definitions.setdefault(prefix + node.name, []).append(node)
+            elif not isinstance(node, ast.expr):
+                self._define(node, prefix + node.name + "." if isinstance(node, ast.ClassDef) else prefix)
+
+    def top(self, qual):
+        """What stands above the body of the classes a function is in: their decorators, and their bases."""
+        marks, bases = [], []
+        while "." in qual:
+            qual = qual.rpartition(".")[0]
+            if qual in self.classes:
+                cls = self.classes[qual]
+                marks, bases = marks + cls.decorator_list, bases + cls.bases + cls.keywords
+        return marks, [b for b in bases if getattr(b, "id", "") != "object"]
+
+    def class_lines(self, qual):
+        return [list(map(dump, part)) for part in self.top(qual)]
+
+    def above(self, qual, node):
+        """The lines above a function whose effect a call may not show: its decorators and those of its class, the bases
+        of its class and of every base that is defined here, and {name: text} for what the decorators depend on."""
+        marks, bases = self.top(qual)
+        marks, line = [n for n in node.decorator_list + marks if not self._plain(n)], []
+        needs = {n: self.globals[n] if self.globals.get(n, "").startswith(IMPORTS) else "".join(map(dump, nodes))
+                 for n, nodes in self.reach(marks).items()}
+        if self.reads_hints(node):
+            needs["a type hint"] = " ".join(dump(a) for a in _hints(node))
+        while bases:
+            base = bases.pop(0)
+            text = ast.unparse(base)
+            if text not in line and not self._plain(getattr(base, "value", base) if isinstance(base, ast.keyword) else base):
+                line.append(text)
+                bases += self.top(text + ".")[1]
+        return list(map(ast.unparse, marks)), line, needs
+
+    def reads_hints(self, node):
+        """A decorator that comes from elsewhere may act on the type hints: FastAPI, Typer and singledispatch do."""
+        return any(not self._plain(d) and (_root(d) not in self.definitions or _last_name(d) == "register")
+                   for d in node.decorator_list)
+
+    def identity(self, node):
+        """Equal for two definitions that do the same thing."""
+        return fingerprint(node) + (" ".join(map(dump, _hints(node))) if self.reads_hints(node) else "")
+
+    def meaning(self, name):
+        """What a name stands for in this file, as text. Empty: nothing that is written here."""
+        return self.globals.get(name, "") + "".join(map(self.identity, self.definitions.get(name, ()))) \
+            + (dump(self.classes[name]) if name in self.classes else "")
+
+    def _plain(self, node):
+        root = _root(node)
+        return _last_name(node) in ("setter", "getter", "deleter") or bool(PLAIN.match(self.globals.get(root, ""))) or \
+            root in ("staticmethod", "classmethod", "property") and root not in self.defined
+
+    def spread(self, names):
+        """These names, and the constants of this file that are worked out from them."""
+        names, more = set(), set(names)
+        while more - names:
+            names |= more
+            more = {n for n, nodes in self.defined.items() if any(
+                uses(d, names) for d in nodes if not isinstance(d, FUNCTION + (ast.ClassDef,)))}
+        return names
+
+    def reach(self, nodes, functions=False):
+        """{name: where this file defines it} for everything these expressions depend on. Functions are left out
+        unless asked for: they are tested themselves."""
+        found, waiting = {}, list(nodes)
+        while waiting:
+            for n in ast.walk(waiting.pop()):
+                if isinstance(n, ast.Name) and n.id in self.defined and n.id not in found:
+                    found[n.id] = [d for d in self.defined[n.id]
+                                   if functions or not isinstance(d, FUNCTION)]
+                    waiting += found[n.id]
+        return found
+
+    def inherited(self, qual, table=None):
+        """The definition a class gets from its bases in this file, for a method (or an attribute) it does not define."""
+        table = self.functions if table is None else table
         cls, _, method = qual.rpartition(".")
         waiting, seen = list(self.bases.get(cls, ())), set()
         while waiting:
             base = waiting.pop(0)
             if base not in seen:
                 seen.add(base)
-                if base + "." + method in self.functions:
-                    return self.functions[base + "." + method]
+                if base + "." + method in table:
+                    return table[base + "." + method]
                 waiting += self.bases.get(base, ())
         return None
+
+    def family(self, cls):
+        """A class with everything in this file that it inherits from or that inherits from it."""
+        out, waiting = set(), [cls]
+        while waiting:
+            one = waiting.pop()
+            if one not in out:
+                out.add(one)
+                waiting += self.bases.get(one, []) + [c for c, bases in self.bases.items() if one in bases]
+        return out
+
+    def still_has(self, qual):
+        """Is there something else under the name of a function that is no longer written here?"""
+        owner, _, last = qual.rpartition(".")
+        if not owner:
+            return qual in self.defined
+        cls = self.classes.get(owner)
+        return cls is not None and bool(cls.bases or cls.decorator_list or last in dir(object))
 
     def _bindings(self, node):
         if isinstance(node, ast.Import):
@@ -105,10 +229,12 @@ class Source:
             for a in node.names:
                 self.globals[a.asname or a.name] = "from %s%s import %s" % (
                     "." * node.level, node.module or "", a.name)
-        elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Expr)):
-            text = dump(node)
-            for name in _stored(node):
+        elif not isinstance(node, FUNCTION + (ast.ClassDef,)):
+            text, names = _meaning(node), _bound(node)
+            for name in names:
                 self.globals[name] = self.globals.get(name, "") + text
+            if not names and not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+                self.loose.append(text)
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 try:
                     self.constants[node.targets[0].id] = ast.literal_eval(node.value)
@@ -132,6 +258,44 @@ def _last_name(node):
     if isinstance(node, ast.Call):
         node = node.func
     return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
+
+
+def _root(node):
+    """`app` in `@app.route("/")`."""
+    while isinstance(node, (ast.Call, ast.Attribute, ast.Subscript)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return getattr(node, "id", "")
+
+
+def _hints(fn):
+    a = fn.args
+    return [x.annotation for x in a.posonlyargs + a.args + [a.vararg] + a.kwonlyargs + [a.kwarg] if x and x.annotation] \
+        + ([fn.returns] if fn.returns else [])
+
+
+def _bound(node):
+    """The names that a statement gives a meaning. What is inside a function or class stays there."""
+    if isinstance(node, FUNCTION + (ast.ClassDef,)):
+        return {node.name}
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return {a.asname or a.name.split(".")[0] for a in node.names}
+    if isinstance(node, ast.Name):
+        return {node.id} if isinstance(node.ctx, ast.Store) else set()
+    if isinstance(node, ast.Lambda):
+        return set()
+    return set().union(*map(_bound, ast.iter_child_nodes(node)))
+
+
+def _meaning(node):
+    """The text of a statement without the hints of an assignment and without the functions inside it."""
+    class Outline(ast.NodeTransformer):
+        def visit_FunctionDef(self, n):
+            return ast.Pass()
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_AnnAssign(self, n):
+            return ast.Assign([n.target], n.value) if n.value else ast.Pass()
+    return dump(Outline().visit(copy.deepcopy(node)))
 
 
 def _stored(node):
@@ -171,7 +335,10 @@ def fingerprint(fn):
 
 def git(args, cwd, env=None):
     env = dict(env or os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0")  # only look: `git status` would rewrite the index
-    done = subprocess.run(["git"] + args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        done = subprocess.run(["git"] + args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        raise NoGit("git is not installed")
     if done.returncode:
         raise UserError("git %s: %s" % (" ".join(args[:3]), done.stderr.decode("utf-8", "replace").strip()))
     return done.stdout.decode("utf-8", "replace")
@@ -189,6 +356,10 @@ def choose_base(root):
             continue
         if base != head:
             return base, "this branch against %s" % name
+    try:
+        git(["rev-parse", "--verify", "--quiet", "HEAD~1"], root)
+    except UserError:
+        raise UserError("nothing to compare: there is one commit, and no Python file changed since")
     return "HEAD~1", "the last commit"
 
 
@@ -201,7 +372,27 @@ def export(root, rev, folder):
     no_downloads = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"]
     git(no_downloads + ["checkout-index", "-a", "-f", "-q", "--prefix=" + os.path.join(folder, "")], root, env=env)
     os.remove(index)
-    drop_outside_links(folder)
+    tidy(folder)
+
+
+LFS_NOTE = re.compile(rb"version https://git-lfs\.\S+\n(?:ext-.*\n)*oid sha256:([0-9a-f]{64})\nsize \d+\n")
+
+
+def unpack_lfs(commit, working_tree):
+    """For a file in Git LFS a commit only holds a note with its checksum. If the working tree has that very file,
+    use it: nothing is downloaded."""
+    for here, _, files in os.walk(commit):
+        for path in (os.path.join(here, name) for name in files):
+            if os.path.getsize(path) > 1000:
+                continue
+            with open(path, "rb") as f:
+                note = LFS_NOTE.fullmatch(f.read())
+            twin = os.path.join(working_tree, os.path.relpath(path, commit))
+            if note and os.path.isfile(twin):
+                with open(twin, "rb") as f:
+                    content = f.read()
+                if hashlib.sha256(content).hexdigest().encode() == note.group(1):
+                    shutil.copyfile(twin, path)
 
 
 def seen_by_git(root):
@@ -226,22 +417,38 @@ def without_git(root):
 
 def export_folder(root, folder, ignored=False):
     """Copy a folder as it is now, without the files that may hold secrets. Inside a repository git knows
-    which ones those are. Outside, or with consent for a folder that git ignores as a whole, names decide."""
+    which ones those are. Outside, and for what git leaves out when --ignored asks for it, names decide."""
     try:
-        git(["rev-parse", "--show-toplevel"], root)
-    except FileNotFoundError:
-        names = without_git(root)
+        names = seen_by_git(root)
     except UserError as e:
-        if "fatal: not a git repository" not in str(e):
+        if not isinstance(e, NoGit) and "not a git repository" not in str(e):
             raise
-        names = without_git(root)
-    else:
-        names = [n for n in seen_by_git(root) if n]
-        if not names and git(["ls-files", "-oi", "--exclude-standard", "-z"], root):
-            if not ignored:
-                raise UserError("git ignores everything in %s, so it may be private. Add --ignored to compare it anyway." % root)
-            names = without_git(root)
-    copy_files(root, names, folder)
+        names, ignored = [], True
+    copy_files(root, names + (list(without_git(root)) if ignored else []), folder)
+
+
+def python_files(root):
+    """(path, content) of every Python file in a folder."""
+    for here, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("__pycache__", "node_modules", "venv"))
+        for path in (os.path.join(here, f) for f in sorted(files) if f.endswith(".py")):
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    yield os.path.relpath(path, root), f.read()
+
+
+def left_out(old, new, old_copy, new_copy):
+    """A note about Python files that differ in two folders and that git did not list in one of them."""
+    def differ(name):
+        with open(os.path.join(old, name), "rb") as a, open(os.path.join(new, name), "rb") as b:
+            return a.read() != b.read()
+    names = sorted(n for n in set(without_git(old)) & set(without_git(new)) if n.endswith(".py")
+                   and not all(os.path.isfile(os.path.join(c, n)) for c in (old_copy, new_copy)) and differ(n))
+    return ["%s: %s" % (listed(names), LEFT_OUT)] if names else []
+
+
+def listed(names):
+    return ", ".join(names[:3]) + (" and %d more" % (len(names) - 3) if len(names) > 3 else "")
 
 
 def export_working_tree(root, folder):
@@ -251,8 +458,13 @@ def export_working_tree(root, folder):
 
 
 def copy_file(source, target):
-    shutil.copyfile(source, target)
-    os.chmod(target, 0o755 if os.stat(source).st_mode & 0o100 else 0o644)
+    shutil.copy(source, target)
+    plain_mode(target)
+
+
+def plain_mode(path):
+    """The two modes that git knows, so that both versions have the same ones."""
+    os.chmod(path, 0o755 if os.stat(path).st_mode & 0o100 else 0o644)
 
 
 def copy_files(root, names, folder):
@@ -267,16 +479,18 @@ def copy_files(root, names, folder):
                 copy_file(source, target)
         except OSError:
             continue
-    drop_outside_links(folder)
+    tidy(folder)
 
 
-def drop_outside_links(folder):
+def tidy(folder):
     """A link that leaves the folder would let tested code reach the real project."""
     home = os.path.realpath(folder) + os.sep
     for here, dirs, files in os.walk(folder):
         for name in dirs + files:
             path = os.path.join(here, name)
-            if os.path.islink(path) and not (os.path.realpath(path) + os.sep).startswith(home):
+            if os.path.isfile(path) and not os.path.islink(path):
+                plain_mode(path)
+            elif os.path.islink(path) and not (os.path.realpath(path) + os.sep).startswith(home):
                 os.unlink(path)
 
 
@@ -335,105 +549,342 @@ def uses(fn, names):
     return None
 
 
-def plan(old_root, new_root, files, only=(), everything=False):
-    """The functions to test, plus the ones that are the same code or cannot be paired."""
-    units, notes, removed, added = [], [], [], []
+def plan(old_root, new_root, files, only=(), everything=False, named=False):
+    """The functions to test, the ones that are the same code, and in words whatever else changed: nothing is
+    passed over without saying so."""
+    units, notes, removed, added, tests, now = [], [], [], [], [], {}
+
+    def wanted(name, file):
+        return not only or any(fnmatch.fnmatch(name, p) or fnmatch.fnmatch(file, p) or name.endswith("." + p) for p in only)
+
     for old_file, new_file in files:
-        if SKIP_FILES.search("/" + (new_file or old_file)):
+        file = new_file or old_file
+        chosen = named or everything or any(fnmatch.fnmatch(file, p) for p in only)
+        if TESTS.search("/" + file) and not chosen:
+            tests.append(file)
             continue
         old = read(old_root, old_file) if old_file else None
         new = read(new_root, new_file) if new_file else None
-        if new_file and new is None:
-            notes.append("%s: %s" % (new_file, UNPARSED))
+        if new_file and new is None or old_file and old is None:
+            notes.append("%s%s: %s" % (file, "" if new_file and new is None else ", the old version", UNPARSED))
+            continue
+        program = PROGRAMS.search("/" + file) and not chosen  # it runs as soon as it is imported
+        if program and old:
+            names = missed(old, new, []) + [q for q in old.functions if q not in new.functions] if new else ["the whole file"]
+            if names:
+                notes.append("%s runs as soon as it is imported, so what changed in it was %s: %s" % (file, NOT_TESTED, listed(names)))
             continue
         if old is None or new is None:
             removed += [(old, q) for q in old.functions] if old else []
             added += [(new, q) for q in new.functions] if new else []
+            now[old or file] = new or Source(file, b"")
             continue
+        now[old] = new
         removed += [(old, q) for q in old.functions if q not in new.functions]
         added += [(new, q) for q in new.functions if q not in old.functions]
-        changed = {n for n in set(old.globals) | set(new.globals) if old.globals.get(n) != new.globals.get(n)}
-        changed_attrs = {n.rsplit(".", 1)[1] for n in set(old.attrs) & set(new.attrs)
-                         if old.attrs[n] != new.attrs[n]} - {"(bases)"}
-        shared = [q for q in new.functions if q in old.functions]
-        for q in [q for q in old.functions if q not in new.functions]:
-            node = new.inherited(q)
-            if node is not None:  # the class still has it, now from a base class
-                unit = Unit(place(old_root, old, q), place(new_root, new, q, node), "now inherited")
-                unit.same_code = fingerprint(old.functions[q]) == fingerprint(node)
-                units.append(unit)
-                removed.remove((old, q))
-        touched = set()
-        for q in shared:
-            a, b = old.functions[q], new.functions[q]
-            owner = q.rpartition(".")[0]
-            before, after = (s.decorators.get(owner, []) for s in (old, new))
-            wrapped = list(map(dump, before)) != list(map(dump, after)) or any(uses(d, changed) for d in after)
-            if everything or wrapped or dump(a) != dump(b):
-                unit = Unit(place(old_root, old, q), place(new_root, new, q))
-                if wrapped and dump(a) == dump(b):
-                    unit.reason = "class decorator"
-                unit.same_code = not (everything or wrapped) and fingerprint(a) == fingerprint(b)
-                units.append(unit)
-                if not unit.same_code:
-                    touched.add(q)
-        for q in shared:
-            if any(u.name == q and u.new.file == new_file and not u.same_code for u in units):
-                continue
-            name = uses(new.functions[q], changed | changed_attrs)
-            if name:
-                units = [u for u in units if not (u.name == q and u.new.file == new_file)]
-                units.append(Unit(place(old_root, old, q), place(new_root, new, q), "uses " + name))
-        # A changed private helper is judged through the functions that call it.
-        front = {q for q in touched if q.rsplit(".", 1)[-1].startswith("_")}
-        for _ in range(4):
-            names = {q.rsplit(".", 1)[-1]: q for q in front}
-            front = set()
-            for q in shared:
-                hit = uses(new.functions[q], set(names) - {q.rsplit(".", 1)[-1]})
-                if hit and not any(u.name == q and u.new.file == new_file and not u.same_code for u in units):
-                    units = [u for u in units if not (u.name == q and u.new.file == new_file)]
-                    units.append(Unit(place(old_root, old, q), place(new_root, new, q), "calls " + hit))
-                    if q.rsplit(".", 1)[-1].startswith("_"):
-                        front.add(q)
+        here = compare_files(old_root, new_root, old, new, everything)
+        removed = [r for r in removed if r[0] is not old or r[1] not in {u.name for u in here}]
+        names = [n for n in missed(old, new, here, everything) if wanted(n.split(" (")[0], file)]
+        if names:
+            notes.append("%s: %s %s%s %s" % (file, listed(names), "" if everything else "changed and ",
+                                             "were" if len(names) > 1 else "was", NOT_TESTED))
+        names = [q for q in new.functions if q not in old.functions and q.endswith("__") and q.rpartition(".")[0] in old.classes
+                 and wanted(q, file)]
+        if names:
+            notes.append("%s: %s, and Python itself calls %s" % (
+                file, listed(names) + (" are new" if len(names) > 1 else " is new"), "them" if len(names) > 1 else "it"))
+        units += here
+    gone = {old.file: [n for n in lost(old, new) if wanted(n, old.file) and not any(
+        s is not new and (n in s.classes or n in s.globals and s.meaning(n) == old.meaning(n)) for s in now.values())]
+        for old, new in now.items() if isinstance(old, Source)}
     for old, q in removed:
-        match = next(((s, n) for s, n in added if n == q and s.file != old.file), None)
+        match = next(((s, n) for s, n in added if n == q and s.file != old.file and alike(old.functions[q], s.functions[n])), None)
         if match:
-            unit = Unit(place(old_root, old, q), place(new_root, match[0], q), "moved")
-            unit.same_code = fingerprint(old.functions[q]) == fingerprint(match[0].functions[q]) \
-                and not _context_changed(old, match[0], old.functions[q])
+            a, b = old.functions[q], match[0].functions[q]
+            unit = Unit(place(old_root, old, q), place(new_root, match[0], q), "moved", above=changed_above(old, match[0], q, a, b))
+            unit.same_code = not unit.above and fingerprint(a) == fingerprint(b) and not _context_changed(old, match[0], a)
             units.append(unit)
             added.remove(match)
-        elif not q.rsplit(".", 1)[-1].startswith("_"):
+        elif ("." not in q or public(q)) and now[old].still_has(q):
+            units.append(Unit(place(old_root, old, q), place(new_root, now[old], q, old.functions[q]), ELSEWHERE))
+        elif public(q) and q.rpartition(".")[0] not in gone[old.file]:  # the class says it all
             print_ = fingerprint(old.functions[q])
             twin = next((n for s, n in added if fingerprint(s.functions[n]) == print_), None)
-            notes.append("%s: %s was %s" % (old.file, q, "renamed to " + twin if twin else "removed"))
-    if only:
-        units = [u for u in units if any(fnmatch.fnmatch(u.name, p) or fnmatch.fnmatch(u.new.file, p)
-                                         or u.name.endswith("." + p) for p in only)]
+            if twin:
+                notes.append("%s: %s was renamed to %s" % (old.file, q, twin))
+            else:
+                gone[old.file].append(q)
+        elif not public(q):
+            gone[old.file].append(q)
+    for old, new in now.items():
+        for name, other in still_used(new_root, new, gone[old.file]).items() if isinstance(old, Source) else ():
+            notes.append("%s: %s was removed, and %s %s" % (old.file, name, other, STILL_USED if "." not in name else "uses that name"))
+            gone[old.file].remove(name)
+    gone = {file: [n for n in names if public(n)] for file, names in gone.items()}
+    notes += ["%s: %s %s removed" % (file, listed(names), "were" if len(names) > 1 else "was") for file, names in gone.items() if names]
+    if tests:
+        notes.append("%s: %s" % (listed(tests), TEST_CODE))
+    units = [u for u in units if wanted(u.name, u.new.file)]
     units.sort(key=lambda u: (u.new.file, u.new.node.lineno))
     return units, notes + [n for n in map(signature_note, units) if n]
 
 
+def lost(old, new):
+    """Constants, classes and fields that others may use and that are no longer there."""
+    return [n for n in list(old.globals) + list(old.classes) + list(old.attrs) if not new.meaning(n)
+            and n not in new.classes and n not in new.attrs and not new.inherited(n, new.attrs)
+            and not old.globals.get(n, "").startswith(IMPORTS)
+            and ("." not in n or n.rpartition(".")[0] in new.classes)]
+
+
+def alike(a, b):
+    """Is it the same function in another file, or did only the name appear again? A main() that goes and another
+    main() that comes have nothing to do with each other."""
+    one, two = (re.findall(r"\w+", ast.unparse(ast.arguments([], n.args.args, None, [], [], None, [])) + " ".join(map(ast.unparse, n.body)))
+                for n in (a, b))
+    return dump(a) == dump(b) or difflib.SequenceMatcher(None, one, two, autojunk=False).ratio() > 0.4
+
+
+def public(name):
+    last = name.rsplit(".", 1)[-1]
+    return not last.startswith("_") or last.startswith("__") and last.endswith("__")
+
+
+def compare_files(old_root, new_root, old, new, everything):
+    """The units of one file: what changed itself, and what depends on something that changed."""
+    units = {}
+
+    def unit(q, reason="changed", node=None, **more):
+        units[q] = Unit(place(old_root, old, q), place(new_root, new, q, node), reason, **more)
+        return units[q]
+
+    shared = [q for q in new.functions if q in old.functions]
+    for q in old.functions:
+        node = None if q in new.functions else new.inherited(q)
+        if node is not None:  # the class still has it, now from a base class
+            unit(q, "now inherited", node).same_code = fingerprint(old.functions[q]) == fingerprint(node)
+        elif q not in new.functions and "." in q and public(q) and new.still_has(q):  # or from a decorator such as @dataclass
+            unit(q, ELSEWHERE, old.functions[q])
+    for q in shared:
+        a, b = old.functions[q], new.functions[q]
+        above = changed_above(old, new, q, a, b)
+        lines = bool(above) or old.class_lines(q) != new.class_lines(q)
+        if everything or lines or dump(a) != dump(b):
+            u = unit(q, "changed" if everything or dump(a) != dump(b) else "decorator or class line", above=above)
+            u.same_code = not (everything or lines) and fingerprint(a) == fingerprint(b)
+    touched = {q for q in shared if q in units and not units[q].same_code}
+    for q in set(shared) - touched:  # a changed decorator shows in what it decorates
+        name = next((n for n in new.reach(new.functions[q].decorator_list + new.top(q)[0], functions=True) if n in touched), None)
+        if name:
+            unit(q, "uses " + name)
+    touched |= {q for q in shared if q in units and not units[q].same_code}
+    changed = new.spread({n for n in set(old.globals) | set(new.globals) if old.globals.get(n) != new.globals.get(n)})
+    changed |= {n.rsplit(".", 1)[1] for n in set(old.attrs) & set(new.attrs) if old.attrs[n] != new.attrs[n]}
+    for q in shared:
+        name = uses(new.functions[q], changed) if q not in touched else None
+        name = name or q not in units and came_or_went(old, new, q)
+        if name:
+            unit(q, "uses " + name)
+    # A changed private helper is judged through the functions that call it.
+    front = {q for q in units if not units[q].same_code and q.rsplit(".", 1)[-1].startswith("_")}
+    for _ in range(4):
+        names = {q.rsplit(".", 1)[-1] for q in front}
+        front = set()
+        for q in shared:
+            last = q.rsplit(".", 1)[-1]
+            hit = uses(new.functions[q], names - {last}) if q not in units or units[q].same_code else None
+            if hit:
+                unit(q, "calls " + hit)
+                if last.startswith("_"):
+                    front.add(q)
+    return list(units.values())
+
+
+def came_or_went(old, new, qual):
+    """The name of something this function uses and that only one version defines: a helper that was removed, a new
+    function called sum, a method that a subclass now overrides."""
+    fn, owner = new.functions[qual], qual.rpartition(".")[0]
+    names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} - set(_stored(fn)) - {a.arg for a in ast.walk(fn) if isinstance(a, ast.arg)}
+    fields = {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
+    for one, two in ((old, new), (new, old)):
+        for name in list(one.functions) + list(one.classes) + list(one.attrs):
+            cls, _, last = name.rpartition(".")
+            if name in two.functions or name in two.classes or name in two.attrs or last.startswith("__"):
+                continue
+            if last in fields and ({owner} | names) & (old.family(cls) | new.family(cls)) if cls else last in names:
+                return last
+    return None
+
+
+def changed_above(old, new, qual, a, b):
+    """In words, what changed above a function that a call may not show. Empty: nothing."""
+    (marks, bases, needs), (marks_now, bases_now, needs_now) = old.above(qual, a), new.above(qual, b)
+    # A base that no longer exists cannot be missed by anyone, and a new one that is written here is no secret.
+    bases_now = [t for t in bases_now if t in bases or t not in new.classes]
+    bases = [t for t in bases if t not in old.classes or t in new.classes]
+    for what, before, after in (("decorator @", marks, marks_now), ("base class ", bases, bases_now)):
+        if before != after:
+            gone, come = (", ".join(what + (t if len(t) <= 140 else t[:85] + "..." + t[-50:]) for t in one if t not in other)
+                          for one, other in ((before, after), (after, before)))
+            return "%s became %s" % (gone, come) if gone and come else gone + " is gone" if gone else come + " is new" if come \
+                else "the %ss have another order" % what.strip(" @")
+    names = sorted(n for n in set(needs) | set(needs_now) if needs.get(n) != needs_now.get(n))
+    return "%s changed, which a decorator uses" % listed(names) if names else ""
+
+
+def missed(old, new, units, everything=False):
+    """What changed in a file and is not tested by any of these units, by name."""
+    nodes = [n for u in units for n in (u.old.node, u.new.node)]
+    seen, out = set(map(id, nodes)), []
+
+    def unseen(ours, source, theirs, other):
+        known = set() if everything else set(map(other.identity, theirs))
+        return [n for n in ours if id(n) not in seen and source.identity(n) not in known]
+    for name, before in old.definitions.items():
+        after = new.definitions.get(name)
+        open_ = after and (unseen(after, new, before, old) or unseen(before, old, after, new))
+        if open_:
+            out.append("%s (line %d)" % (name, open_[0].lineno))
+
+    def loose(names):
+        return not any(uses(n, names) for n in nodes)
+    for n in dict.fromkeys(list(old.globals) + list(new.globals)):
+        a, b = old.globals.get(n, ""), new.globals.get(n, "")
+        if a == b or (a or b).startswith(IMPORTS) or n.startswith("__") and n != "__all__":
+            continue
+        if n == "__all__":
+            if set(map(str, old.constants.get(n, ()))) - set(map(str, new.constants.get(n, ()))):
+                out.append(n)
+            continue
+        if n in old.definitions and n in new.definitions:
+            out.append("what is assigned to " + n)
+        elif a and b and loose(new.spread({n})):
+            out.append(n)
+    out += [n for n, text in old.attrs.items() if new.attrs.get(n, text) != text and loose({n.rsplit(".", 1)[1]})]
+    for n, node in old.classes.items():
+        fields = [[f for f in x.attrs if f.rpartition(".")[0] == n and f in y.attrs] for x, y in ((old, new), (new, old))]
+        if n in new.classes and (node.decorator_list or node.bases) and fields[0] != fields[1]:
+            out.append("the order of the fields of " + n)
+        elif n in new.classes and old.class_lines(n + ".") != new.class_lines(n + ".") \
+                and not any(u.name.startswith(n + ".") for u in units):
+            out.append(n)
+    return out + (["code outside of functions"] if old.loose != new.loose else [])
+
+
+def used_elsewhere(root, unit, callers):
+    """Is a private helper used by anything but these functions of its file? By a setter, by the code at the top of the
+    file, or by another file."""
+    name = unit.name.rsplit(".", 1)[-1]
+
+    def count(node):
+        return sum(getattr(n, "id", getattr(n, "attr", None)) == name for n in ast.walk(node))
+    return count(unit.new.source.tree) > sum(count(p.node) for p in [unit.new] + [c.new for c in callers]) \
+        or bool(mentioned(root, unit.new.file, [unit.name]))
+
+
+def still_used(root, new, names):
+    """{name: another file} for what a file no longer has and another one, no test, still takes from it."""
+    found = mentioned(root, new.file, [n for n in names if "." in n and not public(n)])
+    top = {n for n in names if "." not in n} if "__getattr__" not in new.functions else ()
+    for path, text in python_files(root) if top else ():
+        if path != new.file and not TESTS.search("/" + path) and any(n.encode() in text for n in top):
+            try:
+                found.update((n, path) for n in sorted(top & taken(ast.parse(text), path, new.file, root)) if n not in found)
+            except (SyntaxError, ValueError, RecursionError):
+                continue
+    return found
+
+
+def taken(tree, path, file, root):
+    """The names that the file at this path takes from the other one, with "from m import x" or as "m.x"."""
+    def leads_there(module, level):
+        here = os.path.dirname(path)
+        for _ in range(level - 1):
+            here = os.path.dirname(here)
+        target = module.replace(".", os.sep)
+        places = [here] if level else ["", "src", here]
+        places = [os.path.normpath(os.path.join(p, target + end)) for p in places for end in (".py", "/__init__.py")]
+        known = [p for p in places if p == file or os.path.isfile(os.path.join(root, p))]
+        return known[0] == file if known else not level and module != "" and ("/" + file).endswith("/" + target + ".py")
+    names, modules = set(), set()
+    optional = {id(n) for t in ast.walk(tree) if isinstance(t, ast.Try) and t.handlers for n in t.body}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and id(n) not in optional:
+            for a in n.names:
+                if leads_there(n.module or "", n.level):
+                    names.add(a.name)
+                elif leads_there(".".join(filter(None, [n.module, a.name])), n.level):
+                    modules.add(a.asname or a.name)
+        elif isinstance(n, ast.Import):
+            modules.update(a.asname or a.name for a in n.names if leads_there(a.name, 0))
+    return names | {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and ast.unparse(n.value) in modules}
+
+
+def mentioned(root, file, names):
+    """{private name: another file} where that file, no test, has the name together with the class or module it is from."""
+    found = {}
+    words = {n: (n.rsplit(".", 1)[-1].encode(), {w.encode() for w in n.split(".")[-2:-1] or re.findall(r"\w+", file[:-3])})
+             for n in names}
+    for path, text in python_files(root) if names else ():
+        if path != file and not TESTS.search("/" + path) and any(last in text for last, _ in words.values()):
+            there = set(re.findall(rb"\w+", text))
+            for name, (last, holders) in words.items():
+                if last in there and holders & there:
+                    found.setdefault(name, path)
+    return found
+
+
+def variables(place):
+    """The module's own variables, and those of its classes, that this function may change: SEEN, Box.made."""
+    source, owner, out = place.source, place.qual.rpartition(".")[0], set()
+    for n in ast.walk(place.node):
+        if isinstance(n, ast.Global):
+            out.update(n.names)
+        if isinstance(n, (ast.Attribute, ast.Subscript)) and not isinstance(n.ctx, ast.Load):
+            node = n
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in CHANGERS:
+            node = n.func.value
+        else:
+            continue
+        path = []
+        while isinstance(node, (ast.Attribute, ast.Subscript)):
+            path.append(getattr(node, "attr", ""))
+            node = node.value
+        root = getattr(node, "id", "")
+        if root in source.globals and not source.globals[root].startswith(IMPORTS):
+            out.add(root)
+        elif path and path[-1] and (root in source.classes or root == "cls"):
+            out.add((owner if root == "cls" else root) + "." + path[-1])
+    return out
+
+
 def signature_note(unit):
-    """A renamed or removed parameter breaks people who pass it by name."""
-    def names(fn):
-        a = fn.args
-        return [x.arg for x in a.args + a.kwonlyargs if x.arg not in ("self", "cls") and not x.arg.startswith("_")]
-    old, new = names(unit.old.node), names(unit.new.node)
-    gone = [n for n in old if n not in new]
-    if not gone or unit.new.node.args.kwarg is not None or unit.private:
+    """What callers may no longer write. A call that is still allowed is tested, this one is only named."""
+    a, b = unit.old.node.args, unit.new.node.args
+    if unit.private:
         return None
-    fresh = [n for n in new if n not in old]
-    if len(gone) == len(fresh):
-        return "%s: %s renamed %s, so callers that pass it by name break" % (
-            unit.new.file, unit.name, ", ".join("%s to %s" % p for p in zip(gone, fresh)))
-    return "%s: %s no longer accepts %s" % (unit.new.file, unit.name, ", ".join(gone))
+
+    def names(*lists):
+        return [x.arg for one in lists for x in one if x.arg not in ("self", "cls") and not x.arg.startswith("_")]
+    said = []
+    gone = [] if b.kwarg else [n for n in names(a.args, a.kwonlyargs) if n not in names(b.args, b.kwonlyargs)]
+    if [n for n in gone if n in names(b.posonlyargs)]:
+        said.append("takes %s only by place now" % ", ".join(n for n in gone if n in names(b.posonlyargs)))
+        gone = [n for n in gone if n not in names(b.posonlyargs)]
+    fresh = [n for n in names(b.posonlyargs, b.args, b.kwonlyargs) if n not in names(a.posonlyargs, a.args, a.kwonlyargs)]
+    if gone and len(gone) == len(fresh):
+        said.append("renamed %s, so callers that pass it by name break" % ", ".join("%s to %s" % p for p in zip(gone, fresh)))
+    elif gone:
+        said.append("no longer accepts " + ", ".join(gone))
+    by_place = [n for n in names(a.posonlyargs, a.args) if n in names(b.kwonlyargs)]
+    if by_place and not b.vararg:
+        said.append("takes %s only by name now" % ", ".join(by_place))
+    said += ["no longer accepts %s%s" % (stars, x.arg) for stars, x, y in (("*", a.vararg, b.vararg), ("**", a.kwarg, b.kwarg)) if x and not y]
+    return "%s: %s %s" % (unit.new.file, unit.name, ", and ".join(said)) if said else None
 
 
 def _context_changed(old, new, fn):
-    names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
-    return any(old.globals.get(n) != new.globals.get(n) for n in names if n in old.globals or n in new.globals)
+    return any(old.meaning(n.id) != new.meaning(n.id) for n in ast.walk(fn) if isinstance(n, ast.Name))
 
 
 def call_sites(root, names, limit=250):

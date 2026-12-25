@@ -17,7 +17,11 @@ You changed code and believe it still does the same thing. Check, instead of re-
    makes it a short one.) It needs no tests, no configuration and no API key. It compares the working tree with `HEAD`, or
    the branch with `main` when nothing is uncommitted. Name a base yourself with `notarefactor main`.
 
-2. Read `functions[].verdict`:
+2. Read `behavior_changed`: `true` means that a difference was found, `false` that everything that changed was compared and
+   nothing differed. `null` means that something is still open: name it in your answer. It is in `other_changes` (code
+   that is no function, something removed or renamed) or in a function with the verdict `weak` or `untested`.
+
+   Then read `functions[].verdict`:
 
    | Verdict | Meaning | What to do |
    | --- | --- | --- |
@@ -33,7 +37,8 @@ You changed code and believe it still does the same thing. Check, instead of re-
    To keep the old behaviour pinned, add `--write-tests tests/test_kept_behaviour.py`. It never replaces a file: if that
    name is taken, choose another one.
 
-Exit codes: `0` nothing found, `1` behaviour changed, `2` nothing could be settled.
+Exit codes: `0` no difference found in what could be tested, `1` behaviour changed, `2` nothing could be settled, a changed
+file could not be looked at, or a name was removed that another file still imports. With `--strict`, anything open is a `1`.
 
 For a dependency or Python upgrade, compare the same code in two environments:
 

@@ -108,6 +108,9 @@ class Maker:
         hot = self.hot[kind]
         if hot and self.rng.random() < 0.45:
             return self.rng.choice(hot)
+        if kind == "int" and self.rng.random() < 0.15:  # some numbers that are not on any list
+            limit = self.rng.choice([50, 1000])
+            return self.rng.randint(-limit, limit)
         return self.rng.choice(self.pool[kind])
 
     # -- from a guessed shape
@@ -396,11 +399,9 @@ def simpler(node):
         elif type(v) in (str, bytes) and v:
             n = len(v)
             yield lit(v[:0])
-            step = n // 2
-            while step >= 1:
-                for i in range(0, n, step):
+            for step in sorted({n >> i for i in range(1, n.bit_length())} | {3, 2}, reverse=True):
+                for i in range(0, n, step) if step < n else ():
                     yield lit(v[:i] + v[i + step:])
-                step //= 2
             if type(v) is str:
                 for i, c in enumerate(v[:24]):
                     if c not in "a0 " and c.isalnum():
