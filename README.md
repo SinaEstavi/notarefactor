@@ -93,8 +93,9 @@ tests that hold the old behaviour. Each of those tests is run first: it is only 
 version and fails on the new one. Without such a test no file is written, and a file that exists is only replaced
 if you add `--overwrite`.
 
-In GitHub Actions the report goes to the job summary. A run that breaks always fails the job. `fail: true` makes it a gate:
-then changed behaviour (exit code 1) and an unsettled result (2) fail it too.
+The GitHub action fails on every nonzero exit and on an empty report. It adds the report to the job summary
+even on failure. For a report only, set `continue-on-error: true` on the step. The action uses a fresh directory
+under `$RUNNER_TEMP`, removes it on exit and refuses `--write-tests` to keep the checkout untouched.
 
 ```yaml
 - uses: actions/checkout@v4
@@ -160,8 +161,14 @@ shows up as a difference. The operating system adds a second wall where it can: 
 four things; `bwrap` on Linux, when it is installed and allowed to work, refuses writing and the network and hides other
 processes, but does not stop a new process from starting. You are told when there is no second wall.
 
-The functions run on a copy. Files that git ignores, such as `.env`, are not in it; in a folder without git, hidden files
-and names like `*.pem` or `id_rsa` are left out. Reading is not blocked, though: code that opens a path such as
+Two files copy just those files. Commits copy tracked files. Working trees and `--all` also copy unignored new
+files, skipping hidden and key-like names unless they end in `.py`. Even a tracked `.env` is copied.
+Regular files keep their executable bit (755 or 644).
+
+Two folders follow the working tree rule. If git ignores all files in a folder, the command stops with exit 2.
+Use `--ignored` only after checking for private data. For that folder, outside a repository or without git,
+names decide. Hidden paths, `__pycache__` directories and names like `*.pem` or `id_rsa` are skipped.
+Reading is still allowed. Code that opens a path such as
 `~/.aws/credentials` can read it, and the value can end up in the report. So look at a report before you share it.
 Environment variables are not passed on, apart from a short list such as `PATH`.
 

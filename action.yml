@@ -5,7 +5,6 @@ inputs:
   base: { description: "Commit or branch to compare with", default: "origin/${{ github.base_ref || github.event.repository.default_branch }}" }
   python: { description: "Interpreter that can import your project", default: python }
   args: { description: "More command-line arguments", default: "" }
-  fail: { description: "Also fail the job when behaviour changed or nothing could be settled (a run that breaks always fails it)", default: "false" }
 runs:
   using: composite
   steps:
@@ -14,19 +13,22 @@ runs:
         BASE: ${{ inputs.base }}
         PROJECT_PYTHON: ${{ inputs.python }}
         MORE: ${{ inputs.args }}
-        FAIL: ${{ inputs.fail }}
         PYTHONPATH_TOOL: ${{ github.action_path }}/src
       run: |
+        work=$(mktemp -d "${RUNNER_TEMP:?}/notarefactor.XXXXXXXX")
+        trap 'rm -rf "$work"' EXIT
+        export TMPDIR="$work" PYTHONDONTWRITEBYTECODE=1
+        read -ra args <<< "$MORE"
+        for arg in "${args[@]}"; do
+          if [[ $arg == --w* ]]; then echo "The action cannot write tests."; exit 2; fi
+        done
         code=0
-        # shellcheck disable=SC2086
         PYTHONPATH="$PYTHONPATH_TOOL" python3 -m notarefactor "$BASE...HEAD" --python "$PROJECT_PYTHON" \
-          --markdown $MORE > notarefactor.md 2> notarefactor.err || code=$?
-        cat notarefactor.md notarefactor.err
-        cat notarefactor.md >> "$GITHUB_STEP_SUMMARY"
-        # 0, 1 and 2 with a report are answers. Anything else means that the command itself broke.
-        if [ ! -s notarefactor.md ] || [ "$code" -gt 2 ]; then
-          echo "::error title=notarefactor::It did not run to the end (exit code $code). The reason is in the log."
-          { echo "### notarefactor did not run to the end (exit code $code)"; echo; sed 's/^/    /' notarefactor.err; } >> "$GITHUB_STEP_SUMMARY"
-          exit 1
+          --markdown "${args[@]}" > "$work/report" 2> "$work/errors" || code=$?
+        cat "$work/report" "$work/errors"
+        cat "$work/report" >> "$GITHUB_STEP_SUMMARY"
+        if [ ! -s "$work/report" ]; then
+          sed 's/^/    /' "$work/errors" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$code" = 0 ]; then exit 1; fi
         fi
-        if [ "$FAIL" = true ]; then exit "$code"; fi
+        exit "$code"

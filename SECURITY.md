@@ -15,15 +15,19 @@ notarefactor imports your changed modules and calls their functions. Treat it li
 
 ## What is copied
 
-- **Commits, branches, the working tree and `--all`**: tracked files, and new files that git does not ignore. New files
-  are left out as well when they are hidden or named like a key (next point), unless they are Python files. A tracked
-  file is always copied, also a tracked `.env`.
-- **Two folders**: the same rule when git lists files there. Where it lists none (no repository, git not installed, a
-  package inside a virtual environment) everything is copied except hidden files and folders (`.env`, `.netrc`, `.npmrc`,
-  `.aws`, `.ssh` and every other name that starts with a dot), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
+- **Commits** copy tracked files, even a tracked `.env`. Working trees and `--all` also include unignored new
+  files unless hidden or named like a key. Unignored new Python files always count.
+- **Two folders** follow the working tree rule. If git ignores all files in a folder, exit 2 prevents copying
+  possibly private data. With `--ignored` for that folder, outside a repository or without git, only names decide.
+  The copy skips `__pycache__` directories, hidden paths (any component starting with a dot),
+  `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`,
   `*.kdbx`, and names like `id_rsa` or `id_work`. A password in a file with another name is copied.
 - **Two files**: these two files only.
-- Links that lead out of the copy are removed.
+- Regular files keep their executable bit (755 or 644). Links that lead out of the copy are removed.
+
+The GitHub action keeps temporary files under `$RUNNER_TEMP` and removes its directory on exit. It refuses
+`--write-tests`. Every nonzero exit or empty report fails the step. Reports still go to the job summary.
+Set `continue-on-error: true` for a report only.
 
 ## Who refuses what
 

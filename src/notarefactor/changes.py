@@ -55,6 +55,7 @@ class Source:
         self.file, self.text = file, text
         self.tree = ast.parse(text, file)
         self.functions, self.globals, self.attrs, self.constants, self.bases = {}, {}, {}, {}, {}
+        self.decorators = {}
         self._walk(self.tree.body, "")
         for node in self.tree.body:
             self._bindings(node)
@@ -70,6 +71,7 @@ class Source:
                     continue
                 self.functions[prefix + node.name] = node
             elif isinstance(node, ast.ClassDef):
+                self.decorators[prefix + node.name] = node.decorator_list
                 self._walk(node.body, prefix + node.name + ".")
                 self.bases[prefix + node.name] = [_last_name(b) for b in node.bases]
                 for item in node.body:
@@ -168,7 +170,7 @@ def fingerprint(fn):
 
 
 def git(args, cwd, env=None):
-    env = dict(env or os.environ, GIT_OPTIONAL_LOCKS="0")  # only look: `git status` would rewrite the index
+    env = dict(env or os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0")  # only look: `git status` would rewrite the index
     done = subprocess.run(["git"] + args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if done.returncode:
         raise UserError("git %s: %s" % (" ".join(args[:3]), done.stderr.decode("utf-8", "replace").strip()))
@@ -222,20 +224,34 @@ def without_git(root):
                 yield path
 
 
-def export_folder(root, folder):
-    """Copy a folder as it is now, without the files that may hold secrets. Git knows best which ones
-    those are. Where it lists nothing (no repository, a package in a virtual environment) names decide."""
+def export_folder(root, folder, ignored=False):
+    """Use name filters only outside git or with consent for an ignored folder."""
     try:
+        git(["rev-parse", "--show-toplevel"], root)
+    except FileNotFoundError:
+        names = without_git(root)
+    except UserError as e:
+        if "fatal: not a git repository" not in str(e):
+            raise
+        names = without_git(root)
+    else:
         names = [n for n in seen_by_git(root) if n]
-    except (UserError, OSError):  # not a repository, or git is not installed
-        names = []
-    copy_files(root, names or without_git(root), folder)
+        if not names and git(["ls-files", "-oi", "--exclude-standard", "-z"], root):
+            if not ignored:
+                raise UserError("git ignores the files in %s, which may be private, so use --ignored to include them." % root)
+            names = without_git(root)
+    copy_files(root, names, folder)
 
 
 def export_working_tree(root, folder):
     """Copy what git would see: tracked files as they are now, and new files that are not ignored.
     An ignored file (a .env, a local database) stays out, as it does on the other side."""
     copy_files(root, seen_by_git(root), folder)
+
+
+def copy_file(source, target):
+    shutil.copyfile(source, target)
+    os.chmod(target, 0o755 if os.stat(source).st_mode & 0o100 else 0o644)
 
 
 def copy_files(root, names, folder):
@@ -247,7 +263,7 @@ def copy_files(root, names, folder):
             if os.path.islink(source):
                 os.symlink(os.readlink(source), target)
             elif os.path.isfile(source):
-                shutil.copyfile(source, target)
+                copy_file(source, target)
         except OSError:
             continue
     drop_outside_links(folder)
@@ -349,7 +365,12 @@ def plan(old_root, new_root, files, only=(), everything=False):
         touched = set()
         for q in shared:
             a, b = old.functions[q], new.functions[q]
-            if everything or dump(a) != dump(b):
+            owner = q.rpartition(".")[0]
+            before, after = (s.decorators.get(owner, []) for s in (old, new))
+            if list(map(dump, before)) != list(map(dump, after)) or any(uses(d, changed) for d in after):
+                units.append(Unit(place(old_root, old, q), place(new_root, new, q), "class decorator"))
+                touched.add(q)
+            elif everything or dump(a) != dump(b):
                 unit = Unit(place(old_root, old, q), place(new_root, new, q))
                 unit.same_code = not everything and fingerprint(a) == fingerprint(b)
                 units.append(unit)

@@ -654,6 +654,11 @@ class Search:
             if info.get("own") is False and not place.node.decorator_list:
                 return Result(unit, UNTESTED, why="the module replaces it with something else after defining it")
         skipped = [i.get("skipped", []) for i in (self.info, self.info_new)]
+        if skipped[0] and skipped[0] == skipped[1]:
+            # The same values can come from different expressions or aliases.
+            skipped = [[ast.unparse(d) for d in p.node.decorator_list] +
+                       ["class: " + ast.unparse(d) for d in p.source.decorators.get(p.qual.rpartition(".")[0], [])]
+                       for p in (unit.old, unit.new)]
         best, runs, returned, missing, blocked = {}, 0, 0, collections.Counter(), collections.Counter()
         errors, lost = collections.Counter(), collections.Counter()
         self.queue.extend(self.seeds())
@@ -723,6 +728,7 @@ class Search:
             elif self.chance:
                 result.verdict, result.why = WEAK, "its result depends on chance or on the clock"
             elif skipped[0] != skipped[1]:
+                skipped = [[d if len(d) <= 140 else d[:85] + "..." + d[-50:] for d in side] for side in skipped]
                 result.verdict, result.why = WEAK, "the old version is wrapped by %s and the new one by %s, and what is not " \
                     "installed was left out" % tuple(", ".join(s) or "nothing" for s in skipped)
             elif lost:

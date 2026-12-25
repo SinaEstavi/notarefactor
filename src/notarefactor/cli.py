@@ -18,6 +18,15 @@ examples:
   notarefactor --new-python .venv-new/bin/python --all src/billing.py
                                      same code, two environments (a dependency or Python upgrade)
 
+copies:
+  Two files copy only those files. Git copies tracked files and, in a working
+  tree, unignored new files except hidden or key-like names (new .py files count).
+  Two folders use the working tree rule. Outside git, without git, or with
+  --ignored for a wholly ignored folder, hidden and key-like names stay out.
+  Regular files keep the executable bit. Wholly ignored folders need --ignored
+  or the command exits 2. The action fails on any nonzero exit or empty report.
+  Reports go to the job summary. Use continue-on-error: true for reports only.
+
 exit codes:
   0  no difference found in the functions that could be tested
   1  at least one function behaves differently
@@ -47,6 +56,7 @@ def parser():
                    help="only this function, method or file (repeatable, * allowed)")
     p.add_argument("--all", action="append", default=[], metavar="FILE",
                    help="test every function in FILE, changed or not (for comparing two environments)")
+    p.add_argument("--ignored", action="store_true", help="allow a wholly git-ignored folder (may contain private files)")
     p.add_argument("--runs", type=budget(int), default=2000, help="inputs per function (default 2000)")
     p.add_argument("--seconds", type=budget(float), default=6, help="time limit per function (default 6)")
     p.add_argument("--seed", type=int, default=0, help="change it to explore other inputs")
@@ -123,7 +133,7 @@ def two_files(args, folder):
     for label, path in zip("ab", paths):
         root = os.path.join(folder, label, "project")  # code that looks at its own path must see the same name
         os.makedirs(root)
-        shutil.copy(path, os.path.join(root, target))
+        changes.copy_file(path, os.path.join(root, target))
         roots.append(root)
     return roots[0], roots[1], [(target, target)], only, "%s against %s" % (args.head, args.base)
 
@@ -132,7 +142,7 @@ def two_folders(args, folder):
     """old/ new/: every Python file that exists in both and differs. Works on copies, see export_folder."""
     roots, files = [os.path.join(folder, label, "project") for label in "ab"], []
     for source, root in zip((args.base, args.head), roots):
-        changes.export_folder(os.path.realpath(source), root)
+        changes.export_folder(os.path.realpath(source), root, args.ignored)
     for folder, dirs, names in os.walk(roots[1]):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != "__pycache__")
         for name in sorted(names):

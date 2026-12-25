@@ -50,9 +50,9 @@ class Copies(Case):
     def test_folders_that_git_ignores_are_still_compared(self):
         self.git("init", "-q", "-b", "main"), self.write(".gitignore", "venvs/\n")
         self.folders("plain.txt", "venvs/old", "venvs/new")
-        self.assertIn(SECRET, self.report("venvs/old", "venvs/new"))  # package data is needed, secrets go by name
+        self.assertIn(SECRET, self.report("venvs/old", "venvs/new", "--ignored"))  # package data is needed, secrets go by name
         self.folders(".env", "venvs/old", "venvs/new")
-        self.assertNotIn(SECRET, self.report("venvs/old", "venvs/new"))
+        self.assertNotIn(SECRET, self.report("venvs/old", "venvs/new", "--ignored"))
 
     def test_all_works_on_a_copy(self):
         self.git("init", "-q", "-b", "main"), self.write(".gitignore", ".env\n")
@@ -168,36 +168,30 @@ class CommandLine(Case):
 class Action(Case):
     """The shell script in action.yml, with a stand-in for the command."""
 
-    def step(self, code, report, fail):
+    def step(self, code, report):
         with open(os.path.join(ROOT, "action.yml"), encoding="utf-8") as f:
             script = f.read().split("      run: |\n", 1)[1]
         self.write("bin/python3", "#!/bin/sh\nprintf '%s'\necho 'the reason' >&2\nexit %d\n" % (report, code))
         os.chmod(os.path.join(self.dir, "bin", "python3"), 0o755)
         self.write("summary.md", "")
         env = dict(os.environ, PATH=os.path.join(self.dir, "bin") + os.pathsep + os.environ["PATH"], BASE="main",
-                   PROJECT_PYTHON="python3", MORE="", FAIL=fail, PYTHONPATH_TOOL="src",
+                   PROJECT_PYTHON="python3", MORE="", RUNNER_TEMP=self.dir, PYTHONPATH_TOOL="src",
                    GITHUB_STEP_SUMMARY=os.path.join(self.dir, "summary.md"))
         done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", self.write("step.sh", script)], cwd=self.dir,
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
         with open(os.path.join(self.dir, "summary.md")) as f:
             return done.returncode != 0, done.stdout, f.read()
 
-    def test_a_gate_lets_no_failure_through(self):
-        for code in (1, 2, 3, 127):
-            self.assertTrue(self.step(code, "### report", "true")[0], code)
-        self.assertFalse(self.step(0, "### report", "true")[0])
-
-    def test_answers_do_not_fail_a_job_without_a_gate(self):
-        for code in (0, 1, 2):
-            failed, _, summary = self.step(code, "### report", "false")
-            self.assertEqual((failed, summary), (False, "### report"), code)
+    def test_nonzero_exits_fail_with_a_report(self):
+        for code in (0, 1, 2, 3, 127):
+            failed, _, summary = self.step(code, "### report")
+            self.assertEqual((failed, summary), (code != 0, "### report"), code)
 
     def test_a_broken_run_always_fails_and_says_why(self):
-        for fail in ("true", "false"):
-            for code in (0, 1, 2, 127):
-                failed, log, summary = self.step(code, "", fail)
-                self.assertTrue(failed, (code, fail))
-                self.assertIn("the reason", log), self.assertIn("the reason", summary)
+        for code in (0, 1, 2, 127):
+            failed, log, summary = self.step(code, "")
+            self.assertTrue(failed, code)
+            self.assertIn("the reason", log), self.assertIn("the reason", summary)
 
 
 class SystemSandbox(Case):

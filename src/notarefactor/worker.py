@@ -189,6 +189,9 @@ class Missing:
     def __init__(self, name):
         object.__setattr__(self, "_name", name)
 
+    def __repr__(self):
+        return self._name
+
     def _touch(self):
         name = object.__getattribute__(self, "_name")
         if CALLING:
@@ -206,7 +209,8 @@ class Missing:
         if len(args) == 1 and not kwargs and isinstance(args[0], (types.FunctionType, type)):
             SKIPPED.setdefault(id(args[0]), []).append(name)
             return args[0]
-        return Missing(name + "()")
+        parts = [repr(x) for x in args] + ["%s=%r" % item for item in kwargs.items()]
+        return Missing("%s(%s)" % (name, ", ".join(parts)))
 
     def __getitem__(self, key):
         return Missing(self._touch() + "[]")
@@ -995,7 +999,7 @@ def describe(module, qual):
         obj = getattr(obj, part)
     if isinstance(obj, Missing):
         return {"error": "wrapped by a package that is not installed"}
-    info = {"kind": "function", "params": [], "skipped": skipped(raw) + skipped(owner)}
+    info = {"kind": "function", "params": [], "skipped": skipped(raw) + ["class: " + d for d in skipped(owner)]}
     if isinstance(owner, type):
         if isinstance(raw, (staticmethod, classmethod)):
             info["kind"] = "function"
