@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: notarefactor
+message: "If you use notarefactor in your research or engineering evaluation, please cite it as below."
+type: software
+authors:
+  - given-names: Sina
+    family-names: Estavi
+    email: hello@sinaestavi.com
+repository-code: "https://github.com/SinaEstavi/notarefactor"
+url: "https://github.com/SinaEstavi/notarefactor"
+abstract: >-
+  Zero-dependency differential testing CLI for Python that runs old and new
+  versions of changed functions side by side on synthesized inputs and shrinks
+  confirmed counterexamples where behaviour differs.
+keywords:
+  - python
+  - differential-testing
+  - refactoring
+  - fuzzing
+  - regression-testing
+  - coding-agents
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-26"

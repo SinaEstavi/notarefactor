@@ -1,0 +1,25 @@
+name: Bug Report / False Alarm
+description: Report a false alarm, missed behavioural change, or crash
+labels: ["bug", "triage"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Tool & Runtime Version
+      placeholder: "e.g. v0.1.0 · Python 3.13.2 · macOS 15 / Ubuntu 24.04"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Synthetic Reproduction (No private code or real secrets!)
+      description: Paste small before/after Python files and the exact command you ran.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Output
+    validations:
+      required: true

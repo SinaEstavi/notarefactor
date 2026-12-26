@@ -1,5 +1,11 @@
 # notarefactor
 
+[![CI](https://github.com/SinaEstavi/notarefactor/actions/workflows/ci.yml/badge.svg)](https://github.com/SinaEstavi/notarefactor/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/notarefactor.svg)](https://pypi.org/project/notarefactor/)
+[![Python >=3.9](https://img.shields.io/badge/python-%3E%3D3.9-blue.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Zero Dependencies](https://img.shields.io/badge/runtime_deps-0-brightgreen.svg)](pyproject.toml)
+
 **"Just a refactor", says the agent. This finds the input that proves it wrong.**
 
 ![notarefactor runs on two commits and prints NOT A REFACTOR with a counterexample](docs/demo.svg)
@@ -10,10 +16,62 @@ until the two disagree. Then it shrinks the input and hands it to you.
 
 No tests, no type hints, no configuration, no API key. Nothing leaves your machine.
 
+## Quickstart
+
+**PyPI (once `0.1.0` is published):**
+
 ```sh
+uvx notarefactor            # or: pipx install notarefactor
+```
+
+**From Git or a local checkout (works now):**
+
+```sh
+uvx --from git+https://github.com/SinaEstavi/notarefactor notarefactor
+# or install once:
 uv tool install git+https://github.com/SinaEstavi/notarefactor    # or: pipx install git+https://...
 cd your-repo
-notarefactor            # uncommitted changes, or this branch against main
+notarefactor                # uncommitted changes, or this branch against main
+```
+
+From a cloned checkout without installing:
+
+```sh
+PYTHONPATH=src python3 -B -m notarefactor --seed 404 \
+  --only last_n --only average --only display_name --only leaderboard \
+  examples/looks_right_old.py examples/looks_right_new.py
+```
+
+```text
+Comparing examples/looks_right_new.py against examples/looks_right_old.py.
+
+looks_right_new.py
+  last_n        NOT A REFACTOR  160 runs
+
+    last_n('!', 0)
+      before  returns ''
+      after   returns '!'
+
+  average       NOT A REFACTOR  640 runs, 2/2 branches
+
+    average([])
+      before  returns 0
+      after   raises StatisticsError: mean requires at least one data point
+
+  display_name  NOT A REFACTOR  220 runs
+
+    display_name({'name': 0})
+      before  returns 'guest'
+      after   returns 0
+
+  leaderboard   NOT A REFACTOR  160 runs
+
+    leaderboard([{'score': 0, 'name': 0}, {'score': 1, 'name': 1}])
+      before  returns [1, 0], argument left as it was
+      after   returns [1, 0], and changes its argument to [{'score': 1, 'name': 1}, {'score': 0, 'name': 0}]
+
+
+4 of 4 functions changed behaviour.
 ```
 
 ## Ten clean-ups that would pass review
@@ -210,7 +268,19 @@ This protects you from ordinary code doing its ordinary job. It is not a jail fo
 ## Related work
 
 Running two implementations against each other is an old idea (McKeeman, *Differential Testing for Software*, 1998). We did
-not find a tool that does it for any commit with nothing to set up, so we wrote one. If you want something else:
+not find a tool that does it for any commit with nothing to set up, so we wrote one.
+
+### How it compares
+
+| Tool | Diffs two commits/versions directly? | Needs existing tests? | Needs type hints or specs? | Synthesizes & shrinks counterexamples? | Primary question answered |
+| --- | --- | --- | --- | --- | --- |
+| **`notarefactor`** | **Yes** (git diff, two files/folders, or two Python envs) | **No** | **No** | **Yes** | *"Is there an input where old and new disagree?"* |
+| **`pytest`** | No (runs one version) | Yes | No | No | *"Do the cases we already wrote still pass?"* |
+| **`mypy`** | No (checks one version statically) | No | Yes (annotations) | No | *"Do the static types match?"* |
+| **`mutmut`** | No (mutates current code against tests) | Yes | No | No | *"Does my test suite catch synthetic mutants?"* |
+| **`Hypothesis`** | Only if you write a harness calling both | Yes (property tests) | Strategies / properties | Yes | *"Does this property hold across generated inputs?"* |
+
+If you want something else:
 
 - [Hypothesis](https://github.com/HypothesisWorks/hypothesis) is the right tool when you can state a property yourself.
 - [CrossHair](https://github.com/pschanely/CrossHair) has `diffbehavior`, which compares two typed functions symbolically.
