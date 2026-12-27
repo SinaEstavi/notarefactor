@@ -325,7 +325,12 @@ class Command(Case):
         self.write("m.py", "def f(): return 'è'\n")
         env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"), PYTHONIOENCODING="ascii")
         done = subprocess.run([sys.executable, "-m", "notarefactor"], cwd=self.dir, env=env, capture_output=True)
-        self.assertEqual((done.returncode, done.stderr), (1, b""))
+        allowed = (
+            b"",
+            b"notarefactor: no system sandbox in use; side effects are only blocked inside Python.\n",
+        )
+        self.assertEqual(done.returncode, 1)
+        self.assertIn(done.stderr, allowed)
         self.assertIn(b"\\xe8", done.stdout)
         empty = os.path.join(self.dir, "empty")
         os.mkdir(empty)
